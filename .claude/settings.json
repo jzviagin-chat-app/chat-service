@@ -12,5 +12,17 @@
         ]
       }
     ]
+  },
+  "extraKnownMarketplaces": {
+    "chat-app": {
+      "source": {
+        "source": "github",
+        "repo": "jzviagin-chat-app/chat-infra"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "chat-workflow@chat-app": true
   }
 }
