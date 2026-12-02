@@ -18,6 +18,12 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   `src/` layout, `api/` → `services/` → `db/`, ruff + mypy strict + pytest in CI, JSON logs). Look at
   https://github.com/jzviagin-chat-app/auth-service for the conventions.
 
+## E2E
+**None yet.** This repo is still the placeholder echo server; CI only checks `python3 -m py_compile app.py` and
+builds the image. There are no unit or e2e tests and no way to start the system for tests here. E2E tests come
+with the real service (phase 9 in PLAN.md). When this section gets filled in, it should say how to start the
+service and the things it needs (Redis, Cassandra, auth-service for tokens) and how to run the tests.
+
 ## Working with the owner
 - The owner is learning Python (coming from Node.js): explain the why, with Node equivalents and trade-offs.
   **Don't guess** facts or UI; say when unsure. One step at a time; do only what was asked; explain a step
