@@ -1,8 +1,13 @@
 .git
 .github
+.venv
+.env
 __pycache__
 *.pyc
-README.md
+.mypy_cache
+.pytest_cache
+.ruff_cache
+tests
 .context
 .claude
 CLAUDE.md
