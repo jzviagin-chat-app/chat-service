@@ -74,10 +74,14 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   every call goes through `breaker.call(fn)` (skip if open, timeout, catch the known exceptions, count
   failures), and special cases are reported as fixed events (`breaker.report(Event.MARKER_MISSING)`); the
   breaker alone decides to open or close. No public `trip()` / `close()` that callers flip by hand.
-  **To do:** the gateway's `RedisBreaker` (`gateway/breaker.py`) still has `trip` / `close` / `record_*`
-  called from `registry.py` and `hub.py`: refactor it this way (events: `MARKER_MISSING`, `CONNECTION_LOST`,
-  `PROBE_LOST` → open; `HEALTHY_ROUND` → close). Same behaviour; the chat module's breakers (steps 4–5) start
-  this way.
+  **To do (debt, before phase 9 step 5):** one `RedisLink` (replacing `gateway/breaker.py` and
+  `gateway/channel.py`) owns the outage state (open/closed), the pub/sub connection (connect, subscribe,
+  reconnect on its own every 3 s) and the probe. Others only report: the registry's Redis calls go through
+  `call(fn)`; the heartbeat reports `MARKER_MISSING` / `KEYS_REWRITTEN`; it emits `recovered` (the hub then
+  sends `resync`). The channel handler becomes a plain `def` (hand off, never await). The heartbeat keeps only
+  `conn:` refreshes, replaced sockets and the marker read; `trip` / `close` / `ensure_subscribed` /
+  `reconnect` / `_wait_for_restart` leave the hub. Same behaviour: the unit tests and the outage e2e must
+  pass unchanged. The chat module's breakers (steps 4–5) start this way.
 
 ## Keeping the design current
 If a change affects another service, a contract (WebSocket messages, Redis keys/channels, token use), the chat
