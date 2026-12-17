@@ -70,6 +70,14 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
 - Only rebuildable state in Redis. Never log message contents, tokens or phone numbers.
 - Retry the first Cassandra/Redis connection: new pods are blocked by the NetworkPolicy for a few seconds.
 - Deploys: merging to `main` builds the image and opens a "Deploy chat-service" PR in chat-infra.
+- **A component with state owns its decisions; callers only report what happened.** E.g. a circuit breaker:
+  every call goes through `breaker.call(fn)` (skip if open, timeout, catch the known exceptions, count
+  failures), and special cases are reported as fixed events (`breaker.report(Event.MARKER_MISSING)`); the
+  breaker alone decides to open or close. No public `trip()` / `close()` that callers flip by hand.
+  **To do:** the gateway's `RedisBreaker` (`gateway/breaker.py`) still has `trip` / `close` / `record_*`
+  called from `registry.py` and `hub.py`: refactor it this way (events: `MARKER_MISSING`, `CONNECTION_LOST`,
+  `PROBE_LOST` → open; `HEALTHY_ROUND` → close). Same behaviour; the chat module's breakers (steps 4–5) start
+  this way.
 
 ## Keeping the design current
 If a change affects another service, a contract (WebSocket messages, Redis keys/channels, token use), the chat
