@@ -1,0 +1,9 @@
+# Local development dependencies. Start: docker compose up -d   Stop: docker compose down
+# Same version and settings as the cluster (k8s/redis.yaml in chat-infra): no persistence, only
+# rebuildable state. db 2 = development (like the cluster's shared db), db 15 = tests (wiped by them).
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"

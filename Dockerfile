@@ -23,9 +23,8 @@ COPY --from=build /app /app
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 USER app
-EXPOSE 8000
-# --proxy-headers: take the client's IP from X-Forwarded-For, but only when the request comes from
-# the k3s pod network (10.42.0.0/16), where the HAProxy ingress runs. Trusting "*" would let
-# clients fake their IP by sending the header themselves.
-CMD ["uvicorn", "chat_service.main:app", "--host", "0.0.0.0", "--port", "8000", \
-     "--proxy-headers", "--forwarded-allow-ips", "10.42.0.0/16", "--no-server-header"]
+# 8000: the app (public through the ingress); 9100: Prometheus metrics (inside the cluster only)
+EXPOSE 8000 9100
+# The uvicorn options (proxy headers, WebSocket size limits) live in src/chat_service/server.py,
+# shared with local runs and the tests.
+CMD ["python", "-m", "chat_service.server"]

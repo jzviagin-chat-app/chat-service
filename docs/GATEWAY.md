@@ -1,0 +1,299 @@
+# Gateway: requirements and schema
+
+The gateway is chat-service's socket layer (PLAN.md §4.1 in chat-infra): it holds the devices'
+WebSockets, checks their tokens, keeps the registry in Redis, forwards each device's frames to the chat
+module one at a time and closes sockets when told to. It has no chat logic.
+
+This file is the **written schema** between the gateway, the app, the chat module and auth-service:
+the frames on the socket, the close codes, the envelope passed to chat and the messages on Redis.
+`gateway/` and `chat/` never import each other; they exchange plain JSON-shaped dicts described here.
+The contracts it implements are ARCHITECTURE.md §5.1–5.3 (chat-infra).
+
+Every timer and limit below is a setting (env var in brackets, default after it): see
+`src/chat_service/config.py`.
+
+---
+
+## 1. Frames on the socket
+
+Text frames, one JSON object each, with a string `type`. Unknown fields are ignored everywhere.
+A frame may carry `ref` (any JSON value, chosen by the app) to match an answer to it, and
+`traceparent` (W3C, optional) to continue the app's trace.
+
+### App → gateway
+| Frame | Meaning |
+|---|---|
+| `{"type":"auth","token":"<access token>","protocol":1}` | First frame (within 5 s), and again before the token expires (renewal) |
+| `{"type":"ping"}` | Answered with `{"type":"pong"}` |
+| anything else, e.g. `{"type":"send",...}` | Forwarded to chat (§3) |
+
+### Gateway → app
+| Frame | Meaning |
+|---|---|
+| `{"type":"auth_ok","exp":<unix seconds>}` | Token accepted (connect or renewal); `exp` is the token's |
+| `{"type":"auth_required"}` | The token expired (or is too old during a Redis outage, R8). The app must renew whenever it gets this: a fresh `auth` within 30 s, else 4003. The breaker's recovery doesn't cancel it (intended) |
+| `{"type":"signed_out"}` | The device is signed out; the socket closes with 4004 |
+| `{"type":"upgrade_required","min_protocol":1}` | Unsupported `protocol`; closes with 4005 |
+| `{"type":"resync"}` | Live pushes may have been missed (after a Redis outage): sync from the cursor |
+| `{"type":"pong"}` | Answer to `ping` |
+| `{"type":"error","error":"<code>"[,"ref":...]}` | See the codes below |
+| frames from chat | Whatever the chat module answers (§3) |
+
+Error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
+`rate_limited`, `frame_too_large`, `bad_frame`. `ref` is added only to `unavailable` answers for a
+frame that had one.
+
+### Close codes
+| Code | Why | Frame sent before |
+|---|---|---|
+| 1012 | The pod is shutting down | none |
+| 1009 | A message above `MAX_FRAME_BYTES` + 1 KiB: uvicorn refuses it before reading it into memory (R6.2) | none |
+| 1013 | JWKS unreachable and no usable cached key; or too many unauthenticated sockets on this pod | `error unavailable` (JWKS only) |
+| 4001 | No `auth` within 5 s | `error auth_timeout` |
+| 4002 | Bad or unknown token; renewal for another device | `error invalid_token` |
+| 4003 | Token expired (at connect, or no renewal within the grace) | `error token_expired` |
+| 4004 | Device signed out | `signed_out` |
+| 4005 | Unsupported protocol | `upgrade_required` |
+| 4006 | The device connected again (on this pod or another) | `error replaced` |
+| 4007 | 10 rate-limit refusals in a row | `error rate_limited` (the last refusal) |
+
+---
+
+## 2. Requirements
+
+### R1. Connect and auth
+1. The socket is accepted. If this pod already has `MAX_UNAUTHENTICATED` (1000) sockets that have not
+   authenticated yet, the new one is closed at once with 1013.
+2. The app must send an `auth` frame within `AUTH_TIMEOUT_SECONDS` (5). Otherwise: `error auth_timeout`,
+   close 4001.
+3. Before auth, frames of any other type are ignored (the timer keeps running). Limits (R6) apply.
+4. Supported protocols: {1}. An `auth` frame whose `protocol` is missing or another value:
+   `upgrade_required`, close 4005. (Checked before the token.)
+5. Token check (same rules as auth-service): header `alg` must be `EdDSA`; key chosen by the header's
+   `kid` from the JWKS at `JWKS_URL`; `iss` = `JWT_ISSUER` (`auth-service`); claims `sub`, `did`, `iat`,
+   `exp`, `jti` required; `sub` and `did` must be UUIDs; leeway `TOKEN_LEEWAY_SECONDS` (30).
+6. JWKS cache: keys are kept `JWKS_CACHE_SECONDS` (300). An unknown `kid` refetches, and a stale cache
+   is refreshed, but a fetch is attempted at most once every `JWKS_REFETCH_MIN_SECONDS` (30) per pod.
+   If a fetch fails, a key already in the (stale) cache is still used.
+7. Failures: bad or unknown token → `error invalid_token`, close 4002; expired → `error token_expired`,
+   close 4003; JWKS unreachable and the `kid` not in the cache → `error unavailable`, close 1013.
+8. Then, in this order (ARCHITECTURE §5.1): write `conn:<did>` = gateway id with `EX CONN_TTL_SECONDS`
+   (90); check `revoked:device:<did>`. If it exists: `signed_out`, close 4004, and `conn:<did>` is
+   removed with a compare-and-delete.
+9. Otherwise `auth_ok` with the token's `exp`.
+10. If this pod already holds a socket for the same device, the old one gets `error replaced` and close
+    4006 (the new socket keeps `conn:<did>`).
+
+### R2. Registry and holder channel (Redis db 2, `SHARED_REDIS_URL`)
+1. Gateway id = `POD_NAME` (the hostname outside Kubernetes).
+2. Heartbeat every `HEARTBEAT_INTERVAL_SECONDS` (10) for every authenticated socket, one atomic Lua script
+   per key (pipelined): key missing → `SET conn:<did> <id> EX 90`; key is ours → `EXPIRE 90`; key
+   belongs to another gateway → the device connected elsewhere: close this socket with
+   `error replaced`, 4006.
+3. When any socket closes: compare-and-delete `conn:<did>` (delete only if the value is still ours, and
+   only if this socket is still the pod's current socket for the device).
+4. The gateway subscribes to `gateway:<gateway_id>`. Messages: see §4. `close_device` for a device we
+   hold → `signed_out`, close 4004; for one we don't hold → ignored. Other types and malformed messages
+   are ignored (logged at debug). A lost connection opens the circuit breaker (R8); the heartbeat then
+   makes it subscribe again.
+5. **The background loops never wait on a phone.** What the heartbeat (`resync`, closing a replaced
+   socket), the per-minute revoked sweep (`signed_out`) and the holder channel (`close_device`) send to
+   a socket runs in a task of its own, one per socket, with its steps in order (e.g. `signed_out`, then
+   close 4004); the loop doesn't wait for it. A task not finished within
+   `BACKGROUND_SEND_TIMEOUT_SECONDS` (5) means the phone stopped reading: the gateway gives up on the
+   socket (no close frame can get through). The connection itself goes away when uvicorn's keepalive
+   ping drops it, within about 40 s, or when the phone reads again; until then the socket stays
+   registered. Accepted (owner, 2026-12-17): a stuck phone can't send or receive anyway, and its
+   messages wait in its inbox. It is counted with the code of a close already under way, else 1013. The gateway keeps a reference to
+   each task, logs its errors (type and location only), and cancels the ones still running on shutdown,
+   before the 1012 closes. The device's own frames (replies, R7) are still sent in order and awaited:
+   that is the one-frame-at-a-time rule.
+6. Sends need no lock: uvicorn (`websockets-sansio`) writes each frame whole in one `transport.write`,
+   so frames from two tasks can't interleave. A send or close on a socket that is already closed or
+   gone is logged at debug, never raised.
+
+### R3. Token renewal and expiry
+1. An `auth` frame on an open socket is verified as in R1.4–R1.7, except that failures always close
+   with the R1.7 codes; its `did` must equal the socket's device, else `error invalid_token`, 4002. Then
+   the revoked check (4004 if revoked). Then the socket's `exp` and `iat` are replaced and `auth_ok` sent.
+2. When the token expires (`exp` + leeway): `auth_required`. From then on nothing is forwarded (each
+   forwardable frame gets `auth_required` again), `ping` is still answered, and without a valid `auth`
+   within `RENEWAL_GRACE_SECONDS` (30): `error token_expired`, close 4003.
+3. Every frame also checks the expiry first (a timer can fire late).
+4. During a Redis outage (R8.3), a renewal whose token `iat` is already older than
+   `OUTAGE_TOKEN_MAX_AGE` is not accepted: it gets `auth_required` (not `auth_ok`), the socket keeps its
+   old token, and the grace timer keeps running (it is started if it wasn't). Otherwise an app renewing
+   with its old token would loop between `auth_ok` and `auth_required`. Valid fresh tokens are
+   accepted as in R3.1.
+
+### R4. Revoked checks (`revoked:device:<did>` exists = signed out)
+1. On connect and on every new token (R1.8, R3.1).
+2. On every frame from an authenticated device, after the rate limit (a flood never reaches Redis).
+   An `auth` frame is checked by the renewal itself, after its token (R3.1).
+3. Every `REVOKED_CHECK_INTERVAL_SECONDS` (60) for all the pod's sockets with ONE `MGET`.
+   Every revoked read also reads the `revoked:synced` marker in the same `MGET` (R8).
+4. A hit: `signed_out`, close 4004.
+
+### R5. Keepalive
+1. The app's `{"type":"ping"}` is answered with `{"type":"pong"}` (also while `auth_required`).
+2. WebSocket-level ping/pong is done by uvicorn, not by the gateway: see §6.
+
+### R6. Limits (per socket, in memory)
+1. Token bucket: `RATE_LIMIT_PER_SECOND` (20) frames/s, burst `RATE_LIMIT_BURST` (40). Every frame
+   received counts (auth and ping too, before auth too). Over it: `error rate_limited`, frame dropped.
+   `RATE_LIMIT_MAX_REFUSALS` (10) refusals in a row: close 4007. An accepted frame resets the count.
+2. Frame size (UTF-8 bytes): at most `MAX_FRAME_BYTES_UNAUTHENTICATED` (16 KiB) before auth,
+   `MAX_FRAME_BYTES` (64 KiB) after. Bigger: `error frame_too_large`, frame dropped.
+   Memory guard: uvicorn reads a whole message before the app sees it, so it runs with
+   `ws_max_size` = `MAX_FRAME_BYTES` + 1 KiB (`src/chat_service/server.py`, used by the container, local
+   runs and the tests). A bigger message (before or after auth) is refused by uvicorn without buffering
+   it: close 1009, no error frame. Between the two limits the gateway's own `frame_too_large` answers.
+   uvicorn's WebSocket implementation is pinned to `websockets-sansio`, which stops reading a socket after
+   each message until the app takes it: with one frame at a time, at most one message per socket waits
+   in memory (the rest stays in the kernel's TCP buffers). `ws_max_queue` = 1 (it only applies to the
+   older `websockets` implementation; set so a switch can't allow 32 queued messages again).
+3. Binary frames, invalid JSON, a JSON value that isn't an object, or no string `type`:
+   `error bad_frame`, frame dropped; the socket stays open.
+4. Checks run in this order: rate limit, size, JSON, then expiry, revoked, type.
+
+### R7. Forwarding to chat
+1. Every frame except `auth` and `ping` that passes the checks is passed to the handler that `main.py`
+   gave the gateway, as the envelope of §3. The handler returns a list of frames, sent back in order.
+2. One frame at a time per device: the next frame is not read until the handler answered.
+3. Handler timeout `HANDLER_TIMEOUT_SECONDS` (10), or the handler raises: `error unavailable` (+ `ref`).
+   A raised error is logged with its type and the traceback's file:line locations only, never its
+   message or variables (they could quote the frame).
+   The socket stays open.
+4. `/healthz` answers 503 while the chat module reports unhealthy.
+
+### R8. Redis outage mode: a circuit breaker (decided 2026-12-16)
+Every Redis call goes through one circuit breaker (`gateway/breaker.py`). Outage mode = the breaker is
+open.
+1. **It opens** on the first of:
+   - `connection`: the pub/sub connection for `gateway:<id>` breaks (opens at once);
+   - `failures`: `BREAKER_FAILURE_THRESHOLD` (3) consecutive Redis calls fail; a success resets the count;
+   - `probe_lost`: the probe the previous heartbeat published on `gateway:<id>` never reached our listener
+     (item 5): its connection is dead, sign-out pushes may have been missed;
+   - `marker`: `revoked:synced` is missing (ARCHITECTURE §5.1: Redis lost its data, the revoked list
+     can't be trusted). It is read in the same call as each revoked check: `MGET revoked:device:<did>
+     revoked:synced` on connect, renewal and frames, and added to the per-minute `MGET`; no extra round
+     trip. A missing marker opens it whatever the cause, including auth-service or Postgres being down:
+     the owner accepts that users aren't served then.
+2. **Timeouts and retry:** each Redis call has a `REDIS_TIMEOUT_SECONDS` (0.5) timeout (redis-py's own
+   retries are off). Checks made for a device (the revoked check on connect, renewal and each frame)
+   retry once; if both attempts fail the check accepts (§5.1); both attempts count toward the 3.
+   Background loops (heartbeat, per-minute sweep) don't retry; a failure counts once. Writes for a
+   device (`conn:` on connect, the compare-and-delete on close) are tried once: the heartbeat rewrites
+   `conn:`, and a stale one expires within 90 s.
+3. **While open:** Redis calls are skipped (they fail at once, no timeout wait). New sockets are accepted
+   (their `conn:` is written by the heartbeat). Revoked checks accept. A frame to forward whose token
+   `iat` is older than `OUTAGE_TOKEN_MAX_AGE` (120 s) is not forwarded: `auth_required` and the R3.2
+   grace timer (an honest app renews through auth-service, which needs only Postgres; a revoked device
+   can't); a renewal with such a token gets `auth_required` too (R3.4). The heartbeat runs every
+   `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3) instead of 10 s; it is the only probe (no half-open state). A pending `auth_required` stays pending after the breaker closes:
+   the app must still renew (intended).
+4. **It closes** when one heartbeat sees all of these: the listener subscribed (the heartbeat asks it to,
+   and waits up to 1 s), the round's own probe received by it (waiting up to `REDIS_TIMEOUT_SECONDS`),
+   every socket's `conn:` rewritten by the heartbeat script, and the marker present. A round that opened
+   the breaker (a lost probe) doesn't close it: a later one does. Then `{"type":"resync"}` goes to every
+   connected device, once per outage, and the heartbeat stays at 3 s for `RECOVERY_FAST_HEARTBEAT_SECONDS`
+   (30) more, then goes back to 10 s; if the breaker opens again meanwhile, that window is cancelled. Why:
+   a socket that connected while the closing round was waiting for Redis (after its snapshot) skipped its
+   `conn:` write because the breaker was still open; the next 3 s round writes it.
+5. **The probe: every heartbeat checks the listener end to end.** Each round publishes
+   `{"type":"probe","id":"<new random id>"}` on our own channel, in the heartbeat's pipeline (through the
+   breaker). The listener records the id of the last probe it received; probes are internal: never
+   forwarded, never handled as other channel messages. At the start of the next round, if that probe
+   hasn't arrived (it gets up to `REDIS_TIMEOUT_SECONDS` more; normally it takes milliseconds), the
+   listener drops its connection, subscribes on a new one, and the breaker opens (`probe_lost`). Why not
+   `PUBSUB NUMSUB`: it only reports what Redis believes; a connection that a firewall or NAT dropped
+   silently still counts there while pushes vanish. One lost probe is enough: TCP loses nothing on a
+   healthy connection.
+   - The listener counts as subscribed only once Redis's confirmation of its `SUBSCRIBE` for our channel
+     arrives (sending the command isn't enough). A probe is expected back only if the listener was
+     confirmed subscribed when it was published, so a probe sent before Redis registered the
+     subscription can never count as lost. It counts as lost only if the listener is still on that same
+     subscription: a listener that already noticed its own Redis error (and reconnected, or is
+     reconnecting) is left alone.
+   - With the 10 s heartbeat, a listener that died silently is found within about 20 s (the probe of
+     one round is checked by the next).
+   - A failed `PUBLISH` counts as a normal failure; there is then no probe to check in the next round.
+   - A failed heartbeat only counts toward the 3 failures: the listener reconnects on its own Redis
+     errors and on a lost probe, never because a heartbeat failed.
+6. **The listener never stops silently:** a Redis error is logged and opens the breaker (`connection`),
+   and the listener reconnects when the heartbeat asks. Any other error (also while closing a
+   connection) is logged with its traceback (never the message); a message that caused it is skipped,
+   and listening goes on after a 1 s pause, so a repeating error can't spin; the breaker is not opened
+   for it.
+
+### R9. Startup and shutdown
+1. Startup retries the first Redis connection (`PING`) for up to `REDIS_STARTUP_TIMEOUT_SECONDS` (60),
+   then fails (the pod exits and Kubernetes restarts it).
+2. Shutdown: every socket closed with 1012, their `conn:` keys compare-and-deleted, the channel
+   unsubscribed. (uvicorn also closes open WebSockets with 1012 when it stops.)
+
+### R10. Observability
+1. Prometheus metrics on a separate port, `METRICS_PORT` (9100), at any path (`/metrics` by
+   convention), in the same process. Not on 8000: the ingress routes `/` to port 8000, so anything there
+   is public; 9100 isn't routed. Metrics: `gateway_open_sockets`, `gateway_unauthenticated_sockets` (gauges),
+   `gateway_closes_total{code}` (codes we close with; `client` when the app closed),
+   `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`),
+   `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
+   `auth_required`), `gateway_redis_outage` (0/1: the breaker is open),
+   `gateway_breaker_openings_total{trigger}` (`connection`, `failures`, `marker`, `probe_lost`),
+   `gateway_jwks_fetches_total{outcome}` (`ok`,
+   `error`). Labels hold fixed values only.
+2. Tracing (only with `OTEL_EXPORTER_OTLP_ENDPOINT`): one span per parsed frame, named after its type
+   (`frame` when the type isn't a short lowercase name), child of the frame's `traceparent` when that is
+   valid W3C; the checks, Redis calls and the handler call run inside it, and the envelope carries the
+   span's `traceparent`. One span per holder-channel message, continuing its `traceparent`. Redis
+   commands get spans (the Redis instrumentation).
+3. JSON logs (PR 1 format, plus `trace_id`/`span_id` inside a span): connects and closes with
+   `device_id`, close `code` and `reason`. Never tokens or frame contents.
+
+---
+
+## 3. Gateway → chat: the envelope
+
+The gateway calls the handler with one dict per forwarded frame and awaits a list of frames:
+```json
+{"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "frame": {"type": "send", "ref": 7, "...": "..."}}
+```
+- `frame` is the app's frame as received (unknown fields included).
+- `traceparent` is present when known (the frame's span, or the app's own when tracing is off).
+- The answer is a list of frames (dicts) to send to this socket, in order; `[]` = nothing to send.
+
+The chat module also exposes `healthy() -> bool` (used by `/healthz`).
+
+**Chat stub (until step 5):** a `send` frame gets `{"type":"error","error":"unavailable","ref":<ref>}`;
+every other type gets `[]`. `healthy()` is always true.
+
+## 4. Redis (db 2, shared with auth-service)
+
+| Key / channel | Value | Written by |
+|---|---|---|
+| `conn:<device_id>` | the holder's gateway id, `EX 90`, refreshed every 10 s | the gateway |
+| `revoked:device:<device_id>` | `"1"`; exists = signed out | auth-service (read only here) |
+| `revoked:synced` | `"1"`, rewritten every minute; missing = Redis lost its data: the breaker opens (R8) | auth-service (read only here) |
+| channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
+
+Channel messages:
+- `{"type":"close_device","device_id":"<id>"[,"traceparent":"…"]}`: sign the device out (from auth).
+- `{"type":"deliver",...}`: later (step 5); ignored for now.
+- `{"type":"probe","id":"<random id>"}`: published by this gateway itself, to itself, in every heartbeat
+  (R8.5). Internal: no other service sends it.
+
+## 5. Out of scope for now
+- `deliver` messages and the sync protocol (step 5), the real chat module.
+- Presence and typing events.
+
+## 6. Keepalive (decided 2026-12-16)
+- ASGI (the interface between uvicorn and FastAPI) has no ping/pong messages: the app can neither send a
+  WebSocket ping nor see a pong. So the protocol-level keepalive is uvicorn's own, with its defaults: it
+  pings every open socket every 20 s (`--ws-ping-interval`) and drops a socket whose pong doesn't come
+  within 20 s (`--ws-ping-timeout`). The Dockerfile sets neither flag.
+- A socket dropped that way (or by the network, without a close frame) reaches the gateway as a normal
+  disconnect: the usual cleanup runs, including the compare-and-delete of `conn:<device_id>`, and the close
+  is counted as `client`.
+- The app's own `{"type":"ping"}` → `{"type":"pong"}` stays (R5.1): the app can use it to check the path
+  end to end.
