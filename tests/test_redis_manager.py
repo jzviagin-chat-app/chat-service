@@ -276,6 +276,35 @@ async def test_a_broken_connection_opens_it_and_it_reconnects_and_closes_on_its_
     assert manager.is_subscribed and manager._subscription > subscription
 
 
+async def test_no_subscriber_goes_unread_after_the_connection_breaks(
+    start_manager: StartManager, redis: Redis
+) -> None:
+    """redis-py reconnects and re-subscribes a broken PubSub on its own before it raises. That
+    connection must never count as a subscriber while nobody reads it: every message Redis
+    delivered to a subscriber reaches the listener. The first new attempt is immediate (the
+    3 s retry interval is 3600 s here)."""
+    manager = await start_manager()
+    received: list[str] = []
+    manager.on_message(lambda channel, data: received.append(data))
+    subscription = manager._subscription
+    await redis.client_kill_filter(_type="pubsub")
+    delivered: list[str] = []  # messages Redis handed to at least one subscriber
+    deadline = asyncio.get_running_loop().time() + 1.0
+    n = 0
+    while asyncio.get_running_loop().time() < deadline:
+        n += 1
+        if await redis.publish(CHANNEL, f"m{n}") > 0:
+            delivered.append(f"m{n}")
+        await asyncio.sleep(0.01)
+    assert manager.is_subscribed and manager._subscription > subscription  # back at once
+    assert delivered  # the test saw the new subscription
+
+    async def all_read() -> bool:
+        return set(delivered) <= set(received)
+
+    await eventually(all_read)
+
+
 async def test_it_stays_open_without_a_subscription(
     start_manager: StartManager, redis: Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:

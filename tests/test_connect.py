@@ -15,6 +15,7 @@ from tests.conftest import (
     StartServer,
     assert_open,
     auth_frame,
+    eventually,
     frames_until_closed,
     needs_redis,
     recv,
@@ -179,7 +180,11 @@ async def test_revoked_device_is_signed_out_at_connect(
         frames, code = await frames_until_closed(ws)
     assert frames == [{"type": "signed_out"}]
     assert code == 4004
-    assert await redis.get(f"conn:{device_id}") is None  # compare-and-delete after sign-out
+
+    async def released() -> bool:  # compare-and-delete in the cleanup, after the close is sent
+        return await redis.get(f"conn:{device_id}") is None
+
+    await eventually(released)
 
 
 async def test_conn_is_written_before_the_revoked_check(

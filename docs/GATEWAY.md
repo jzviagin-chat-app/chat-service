@@ -220,8 +220,11 @@ is open OR `revoked:synced` is missing**.
    - With the 10 s interval, a connection that died silently is found within about 20 s.
    - A failed `PUBLISH` counts as a normal failure; there is then no probe to check in the next round.
    - A failed heartbeat (the gateway's `conn:` batch) only counts toward the 3 failures.
-6. **The manager never stops silently:** a pub/sub Redis error is logged, opens it (`connection`), and it
-   reconnects on its own every `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3). Any other error in its loops is
+6. **The manager never stops silently:** a pub/sub Redis error is logged and opens it (`connection`);
+   the broken connection is closed at once and a new one subscribes: the first attempt immediately, then
+   every `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3) while it keeps failing. redis-py's own automatic
+   re-subscribe is turned off: it re-subscribed the broken connection before reporting the error, so
+   Redis counted a subscriber that nobody read and sign-out pushes to it were lost. Any other error in its loops is
    logged (type and location only, never a message) and the loop goes on after a 1 s pause, so a
    repeating error can't spin. A listener that raises is logged the same way and skipped; the message is
    never logged.

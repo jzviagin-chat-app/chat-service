@@ -16,9 +16,11 @@ It owns:
                      It closes only by itself, in a probe round (no half-open state, no public
                      close): subscribed (confirmed by Redis), the round's probe arrived, and the
                      probe's PUBLISH succeeded.
-  pub/sub            one connection for the subscribed channels; it reconnects on its own (every
-                     OUTAGE_HEARTBEAT_INTERVAL_SECONDS while down). Messages go to the on_message
-                     listeners; probes never do.
+  pub/sub            one connection for the subscribed channels; a broken one is closed at once
+                     and replaced (first attempt immediately, then every
+                     OUTAGE_HEARTBEAT_INTERVAL_SECONDS while it keeps failing). redis-py's own
+                     re-subscribe is off, so no connection Redis counts as a subscriber goes
+                     unread. Messages go to the on_message listeners; probes never do.
   the probe          every HEARTBEAT_INTERVAL_SECONDS (10 s) it publishes {"type":"probe","id":...}
                      on the first subscribed channel; the next round checks that it arrived. Every
                      3 s while open, and for RECOVERY_FAST_HEARTBEAT_SECONDS (30 s) after closing.
@@ -124,6 +126,7 @@ class RedisManager:
         self._channels: list[str] = []
         self._confirmed: set[str] = set()  # channels Redis confirmed on the current connection
         self._subscribed = False  # every channel confirmed on the current connection
+        self._failed_attempts = 0  # failed connections in a row (since the last subscription)
         # Counts confirmed subscriptions: a probe sent during an older one says nothing now.
         self._subscription = 0
         self._restart = asyncio.Event()  # asks the pub/sub loop for a new connection
@@ -296,23 +299,31 @@ class RedisManager:
     async def _pubsub_loop(self) -> None:
         while not self._stopping.is_set():
             try:
-                if self._channels:
-                    await self._listen()
-                else:  # nothing to subscribe to yet: wait for subscribe()
+                if not self._channels:  # nothing to subscribe to yet: wait for subscribe()
                     await self._wait_for_restart(seconds=None)
+                elif await self._listen() and self._failed_attempts > 1:
+                    # The first new attempt after a failure is immediate; while it keeps
+                    # failing, every 3 s (sooner when asked for, or when stopping).
+                    await self._wait_for_restart(seconds=self._outage_interval)
             except Exception as e:
                 # Not Redis: a bug. Log it, start over on a new connection after a pause.
                 log.error("redis pubsub loop failed", extra=exception_summary(e))
                 await self._pause()
 
-    async def _listen(self) -> None:
-        """One connection, until a restart, a stop or a Redis error."""
+    async def _listen(self) -> bool:
+        """One connection, until a restart, a stop or a Redis error. True = it failed."""
         self._restart.clear()
         self._confirmed = set()
         # Subscribe confirmations are kept: subscribed only once Redis confirms it.
         pubsub = self.client.pubsub(ignore_subscribe_messages=False)
         try:
             await pubsub.subscribe(*self._channels)  # only sends the command
+            # redis-py re-subscribes a broken connection on its own, inside the failing call,
+            # before it raises (even with retries off). Nobody would read that connection while
+            # Redis counts it as a subscriber, so messages to it would be lost: turn that off.
+            # A broken connection is always replaced by a new one here instead.
+            if pubsub.connection is not None:
+                pubsub.connection.deregister_connect_callback(pubsub.on_connect)
             while not (self._stopping.is_set() or self._restart.is_set()):
                 message = await pubsub.get_message(timeout=self._poll_seconds)
                 if message is not None:
@@ -322,10 +333,10 @@ class RedisManager:
             # On restart: no UNSUBSCRIBE over a connection that may be dead; aclose() drops it.
         except _CALL_ERRORS as e:
             self._subscribed = False
+            self._failed_attempts += 1
             log.warning("redis pubsub connection failed", extra={"error": type(e).__name__})
             self._set_open("connection")
-            # Try again in 3 s (sooner when a new connection is asked for, or when stopping).
-            await self._wait_for_restart(seconds=self._outage_interval)
+            return True  # the connection is closed below, before any wait
         finally:
             self._subscribed = False
             try:
@@ -333,6 +344,7 @@ class RedisManager:
             except Exception as e:
                 # The connection is dropped either way; the next attempt uses a new one.
                 log.error("redis pubsub close failed", extra=exception_summary(e))
+        return False
 
     def _handle(self, message: dict[str, Any]) -> None:
         kind = message["type"]
@@ -361,6 +373,7 @@ class RedisManager:
         if not self._subscribed and self._confirmed.issuperset(self._channels):
             self._subscription += 1
             self._subscribed = True
+            self._failed_attempts = 0
             log.info("redis pubsub subscribed")
 
     def _record_probe(self, probe_id: str) -> None:
