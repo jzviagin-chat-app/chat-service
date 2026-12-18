@@ -45,8 +45,9 @@ in docs/GATEWAY.md §3, so the gateway can become its own service later.
 
 It needs Redis (from `compose.yaml`, Docker Desktop running) and auth-service running locally on port
 8000 (for its JWKS and to get a token; see auth-service's README), using the same Redis db as
-`SHARED_REDIS_URL`: auth-service keeps the `revoked:synced` marker there, and without it the gateway's
-stays in outage mode (docs/GATEWAY.md R8). Without auth-service, set it by hand:
+`SHARED_REDIS_URL`: auth-service keeps the `revoked:synced` marker there. Without it the gateway
+reports it missing (`gateway_revoked_marker_missing`), and outage mode, once on, never ends
+(docs/GATEWAY.md R8). Without auth-service, set it by hand:
 `docker compose exec redis redis-cli -n 2 set revoked:synced 1`.
 ```bash
 cd "$(git rev-parse --show-toplevel)"

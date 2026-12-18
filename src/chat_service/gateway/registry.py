@@ -13,8 +13,8 @@ Every call goes through the RedisManager (core/redis_manager.py): while it is op
 skipped at once (RedisUnavailable); a failed call raises RedisCallFailed. The revoked checks made
 for a device (connect, renewal, frames) retry once; when both attempts fail they answer "not
 revoked" (the owner accepted that risk, ARCHITECTURE.md §5.1). Every revoked read also reads
-revoked:synced in the same MGET; a missing marker is reported to the hub (`on_marker_missing`),
-which decides.
+revoked:synced in the same MGET; every marker read is reported to the hub (`on_marker`), which
+decides what it means.
 """
 
 import contextlib
@@ -96,12 +96,12 @@ class Registry:
         redis: RedisManager,
         gateway_id: str,
         conn_ttl_seconds: int,
-        on_marker_missing: Callable[[], None],
+        on_marker: Callable[[bool], None],
     ) -> None:
         self._redis = redis
         self.gateway_id = gateway_id
         self._ttl = conn_ttl_seconds
-        self._on_marker_missing = on_marker_missing
+        self._on_marker = on_marker  # called with True (present) / False (missing) on every read
         self._heartbeat = redis.register_script(_HEARTBEAT_LUA)
         self._compare_and_delete = redis.register_script(_COMPARE_AND_DELETE_LUA)
 
@@ -130,8 +130,7 @@ class Registry:
                 return False
             except RedisCallFailed:
                 continue
-            if marker is None:
-                self._on_marker_missing()
+            self._on_marker(marker is not None)
             return revoked is not None
         return False
 
@@ -143,14 +142,13 @@ class Registry:
             values = await self._redis.mget(keys)
         except RedisManagerError:
             return set()
-        if values[-1] is None:
-            self._on_marker_missing()
+        self._on_marker(values[-1] is not None)
         return {d for d, value in zip(device_ids, values, strict=False) if value is not None}
 
     async def heartbeat(self, device_ids: Iterable[str]) -> HeartbeatResult | None:
         """The marker check and the heartbeat script for every device, in one batch (one round
-        trip). None = the call failed or was skipped (background loops don't retry). The caller
-        (the hub) decides what a missing marker means."""
+        trip). None = the call failed or was skipped (background loops don't retry). The marker
+        read is reported to `on_marker` too."""
         ids = list(device_ids)
 
         async def queue(pipe: Pipeline) -> None:
@@ -168,10 +166,12 @@ class Registry:
             return None
         if isinstance(results[0], Exception):
             return None
+        marker = bool(results[0])
+        self._on_marker(marker)
         statuses: dict[str, Heartbeat] = {}
         for device_id, result in zip(ids, results[1:], strict=True):
             if isinstance(result, Exception):
                 log.warning("conn: write failed", extra={"device_id": device_id})
             else:
                 statuses[device_id] = Heartbeat(int(result))
-        return HeartbeatResult(statuses, len(statuses) == len(ids), bool(results[0]))
+        return HeartbeatResult(statuses, len(statuses) == len(ids), marker)

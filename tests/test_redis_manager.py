@@ -21,8 +21,7 @@ from chat_service.core.redis_manager import (
     RedisUnavailable,
     RedisUnavailableAtStartup,
 )
-from tests.conftest import _TEST_REDIS, eventually, needs_redis
-from tests.test_registry import DEAD_REDIS_URL, dead_redis
+from tests.conftest import _TEST_REDIS, DEAD_REDIS_URL, dead_redis, eventually, needs_redis
 
 pytestmark = needs_redis
 

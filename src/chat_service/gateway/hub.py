@@ -7,9 +7,10 @@ outage mode.
                      trip (R2.2)
   revoked loop       every 60 s: ONE MGET of all sockets' revoked:device:<did> keys (R4.3)
   holder channel     gateway:<id>, through the RedisManager: close_device from auth-service (R2.4)
-  outage mode        R8: on when the RedisManager opens or the marker is missing; off when the
-                     manager is closed and a heartbeat round sees the marker and rewrote every
-                     conn: key. Then every socket gets one `resync`.
+  outage mode        R8: on when the RedisManager opens; off when the manager is closed and a
+                     heartbeat round sees the revoked:synced marker and rewrote every conn: key.
+                     Then every socket gets one `resync`. A missing marker on its own is only
+                     reported (gauge + log), it doesn't start outage mode.
 
 Redis itself (open/closed, the pub/sub connection, the probe) is the RedisManager's
 (core/redis_manager.py); the hub only listens to it and calls it.
@@ -36,7 +37,13 @@ from starlette.websockets import WebSocket
 
 from chat_service.config import Settings
 from chat_service.core.logging import exception_summary
-from chat_service.core.metrics import BREAKER_OPENINGS, OPEN_SOCKETS, REDIS_OUTAGE, REVOKED_HITS
+from chat_service.core.metrics import (
+    BREAKER_OPENINGS,
+    OPEN_SOCKETS,
+    REDIS_OUTAGE,
+    REVOKED_HITS,
+    REVOKED_MARKER_MISSING,
+)
 from chat_service.core.redis_manager import RedisManager
 from chat_service.gateway import protocol
 from chat_service.gateway.connection import DeviceSocket
@@ -67,9 +74,7 @@ class Gateway:
         self.handler = handler
         self.tracer = tracer
         self.gateway_id = settings.pod_name
-        self.registry = Registry(
-            redis, self.gateway_id, settings.conn_ttl_seconds, self._on_marker_missing
-        )
+        self.registry = Registry(redis, self.gateway_id, settings.conn_ttl_seconds, self._on_marker)
         self.sockets: dict[str, DeviceSocket] = {}  # authenticated, by device id
         self._all: set[DeviceSocket] = set()  # every open socket, authenticated or not
         self.unauthenticated = 0
@@ -82,7 +87,9 @@ class Gateway:
         self._outage = False
         self._outage_started = asyncio.Event()  # wakes the heartbeat loop up to switch to 3 s
         self.fast_heartbeat_until = 0.0  # monotonic time; the 30 s of 3 s rounds after recovery
+        self.marker_missing = False  # the last read of revoked:synced found it missing
         REDIS_OUTAGE.set(0)
+        REVOKED_MARKER_MISSING.set(0)
 
     @property
     def outage(self) -> bool:
@@ -206,7 +213,8 @@ class Gateway:
     async def heartbeat_round(self) -> None:
         """R2.2: conn: rewritten or refreshed for every socket, and the marker read, in one round
         trip. A socket whose key another gateway holds is closed (replaced). Leaves outage mode
-        when the RedisManager is closed, the marker is there and every key was written: then
+        when the RedisManager is closed, the marker is there (after a Redis restart that lost its
+        data: once auth-service wrote it again) and every key was written: then
         every device gets one `resync`, and the heartbeat stays at 3 s for
         RECOVERY_FAST_HEARTBEAT_SECONDS (a socket that connected while Redis was unavailable, after
         this round's snapshot, had its own conn: write skipped; the next round writes it)."""
@@ -222,10 +230,7 @@ class Gateway:
                     sock,
                     sock.close(Close.REPLACED, protocol.error(Error.REPLACED), reason="replaced"),
                 )
-        if not result.marker:
-            self._enter_outage("marker")
-            return
-        if self._outage and result.all_written and not self.redis.is_open:
+        if self._outage and result.marker and result.all_written and not self.redis.is_open:
             self._leave_outage()
 
     async def revoked_round(self) -> None:
@@ -248,13 +253,23 @@ class Gateway:
             self._round_tasks.add(task)
             task.add_done_callback(self._round_tasks.discard)
 
-    def _on_marker_missing(self) -> None:
-        """Registry: revoked:synced is missing (Redis lost its data, the list can't be trusted)."""
-        self._enter_outage("marker")
+    def _on_marker(self, present: bool) -> None:
+        """Registry: the result of every revoked:synced read. Only reported (decided 2026-12-18):
+        while auth-service is down no device can be signed out, and the revoked keys outlive the
+        tokens they refuse, so the list stays complete; Redis losing its data drops every
+        connection, which opens the RedisManager anyway. Logged once per change."""
+        if present == (not self.marker_missing):
+            return
+        self.marker_missing = not present
+        REVOKED_MARKER_MISSING.set(0 if present else 1)
+        if present:
+            log.info("revoked marker back")
+        else:
+            log.warning("revoked marker missing")
 
     def _enter_outage(self, trigger: str) -> None:
-        """Only the first trigger of an outage is counted. `trigger`: connection, failures,
-        probe_lost (from the RedisManager) or marker."""
+        """Only the first trigger of an outage is counted. `trigger`: the RedisManager's reason
+        (connection, failures, probe_lost)."""
         if self._outage:
             return
         self._outage = True

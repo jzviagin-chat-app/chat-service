@@ -166,22 +166,27 @@ frame that had one.
    The socket stays open.
 4. `/healthz` answers 503 while the chat module reports unhealthy.
 
-### R8. Redis outage mode (decided 2026-12-16; refactored 2026-12-18)
+### R8. Redis outage mode (decided 2026-12-16; refactored and marker rule changed 2026-12-18)
 Every Redis call goes through one `RedisManager` (`core/redis_manager.py`): generic infrastructure that
 owns the client, an open/closed state ("is Redis reachable"), the pub/sub connection and a probe, and
-knows nothing about devices or keys. The gateway (`gateway/hub.py`) decides **outage mode = the manager
-is open OR `revoked:synced` is missing**.
+knows nothing about devices or keys. The gateway (`gateway/hub.py`) decides **outage mode starts when
+the manager opens** (and only then).
 1. **The manager opens** on the first of:
    - `connection`: the pub/sub connection breaks (opens at once);
    - `failures`: `BREAKER_FAILURE_THRESHOLD` (3) consecutive Redis calls fail; a success resets the count;
    - `probe_lost`: the probe it published on `gateway:<id>` never arrived (item 5): the connection is
      dead, sign-out pushes may have been missed.
 
-   **Outage mode also starts** with `marker`: `revoked:synced` is missing (ARCHITECTURE §5.1: Redis lost
-   its data, the revoked list can't be trusted). It is read in the same call as each revoked check:
-   `MGET revoked:device:<did> revoked:synced` on connect, renewal and frames, added to the per-minute
-   `MGET` and to the heartbeat's batch; no extra round trip. A missing marker starts it whatever the
-   cause, including auth-service or Postgres being down: the owner accepts that users aren't served then.
+   **The marker `revoked:synced`** is read in the same call as each revoked check: `MGET
+   revoked:device:<did> revoked:synced` on connect, renewal and frames, added to the per-minute `MGET`
+   and to the heartbeat's batch; no extra round trip. **Missing on its own, it doesn't start outage
+   mode** (owner, 2026-12-18): it is only reported (gauge `gateway_revoked_marker_missing`, and one log
+   line when it goes missing and one when it is back, not one per read). Frames and renewals are handled
+   normally (no 120 s rule) and a present `revoked:device:<did>` still signs the device out. Why: while
+   auth-service is down no device can be signed out (sign-outs go through it), and the revoked keys
+   live 17 min, longer than the tokens they refuse, so the list stays complete; the real data-loss case,
+   a Redis restart, drops every connection, which opens the manager anyway. It still matters for ending
+   outage mode (item 4).
 2. **Timeouts and retry:** each Redis call has a `REDIS_TIMEOUT_SECONDS` (0.5) timeout (redis-py's own
    retries are off). Checks made for a device (the revoked check on connect, renewal and each frame)
    retry once; if both attempts fail the check accepts (§5.1); both attempts count toward the 3.
@@ -200,7 +205,9 @@ is open OR `revoked:synced` is missing**.
    confirmed the `SUBSCRIBE`), the round's own probe received (waiting up to `REDIS_TIMEOUT_SECONDS`) and
    its `PUBLISH` succeeded. A round that opened it (a lost probe) doesn't close it: a later one does.
    **Outage mode ends** when the manager is closed and a heartbeat round sees the marker and rewrote every
-   socket's `conn:` (when the manager closes, the gateway runs that round at once). Then
+   socket's `conn:` (when the manager closes, the gateway runs that round at once). So after a Redis
+   restart that lost its data, outage mode (fresh tokens only) lasts until auth-service writes the marker
+   again (within a minute while auth is up). Then
    `{"type":"resync"}` goes to every connected device, once per outage, and the heartbeat stays at 3 s for
    `RECOVERY_FAST_HEARTBEAT_SECONDS` (30) more, then goes back to 10 s; if outage mode starts again
    meanwhile, that window is cancelled. Why: a socket that connected while Redis was unavailable, after
@@ -243,8 +250,9 @@ is open OR `revoked:synced` is missing**.
    `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
    `auth_required`), `gateway_redis_outage` (0/1: outage mode, R8),
-   `gateway_breaker_openings_total{trigger}` (outage mode starts: `connection`, `failures`, `probe_lost`
-   from the RedisManager, `marker` from the gateway; only the first trigger of an outage counts),
+   `gateway_breaker_openings_total{trigger}` (outage mode starts, by the RedisManager's reason:
+   `connection`, `failures`, `probe_lost`; only the first of an outage counts),
+   `gateway_revoked_marker_missing` (0/1: the last read of `revoked:synced` found it missing),
    `gateway_jwks_fetches_total{outcome}` (`ok`,
    `error`). Labels hold fixed values only.
 2. Tracing (only with `OTEL_EXPORTER_OTLP_ENDPOINT`): one span per parsed frame, named after its type
@@ -278,7 +286,7 @@ every other type gets `[]`. `healthy()` is always true.
 |---|---|---|
 | `conn:<device_id>` | the holder's gateway id, `EX 90`, refreshed every 10 s | the gateway |
 | `revoked:device:<device_id>` | `"1"`; exists = signed out | auth-service (read only here) |
-| `revoked:synced` | `"1"`, rewritten every minute; missing = Redis lost its data: outage mode (R8) | auth-service (read only here) |
+| `revoked:synced` | `"1"`, rewritten every minute; missing: reported (gauge, log); it keeps outage mode on after Redis was unavailable (R8) | auth-service (read only here) |
 | channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
 
 Channel messages:

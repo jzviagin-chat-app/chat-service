@@ -23,13 +23,6 @@ from tests.conftest import (
 
 pytestmark = needs_redis
 
-# Nothing listens on port 1: every command fails at once ("connection refused").
-DEAD_REDIS_URL = "redis://127.0.0.1:1/15"
-
-
-def dead_redis() -> Redis:
-    return Redis.from_url(DEAD_REDIS_URL, socket_connect_timeout=0.2, socket_timeout=0.2)
-
 
 async def publish(redis: Redis, server: Server, message: dict[str, Any] | str) -> int:
     data = message if isinstance(message, str) else json.dumps(message)

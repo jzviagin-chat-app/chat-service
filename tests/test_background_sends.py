@@ -19,6 +19,7 @@ from tests.conftest import (
     enter_outage,
     eventually,
     needs_redis,
+    recover,
     recv,
 )
 
@@ -64,9 +65,9 @@ async def test_a_stuck_socket_doesnt_hold_up_the_loops_and_is_dropped(
     assert await closed_by_server(other, wait=1)  # handled while the stuck send still hangs
 
     # The heartbeat (ending outage mode sends resync) and the sweep return at once.
-    await enter_outage(gateway, redis)
+    await enter_outage(gateway)
     began = time.monotonic()
-    await gateway.heartbeat_round()
+    await recover(gateway)
     await redis.set(f"revoked:device:{stuck.device_id}", "1")
     await gateway.revoked_round()
     assert time.monotonic() - began < 1.0
@@ -88,8 +89,8 @@ async def test_a_stuck_resync_drops_the_socket_after_the_timeout(
     gateway = server.gateway
     device = await connect_device(server)
     sock, started = stick(server, device)
-    await enter_outage(gateway, redis)
-    await gateway.heartbeat_round()  # ends outage mode; the resync hangs
+    await enter_outage(gateway)
+    await recover(gateway)  # ends outage mode; the resync hangs
     await asyncio.wait_for(started.wait(), 2)
     assert await closed_by_server(device)
     assert sock.close_code == 1013
@@ -102,8 +103,8 @@ async def test_sends_still_running_are_cancelled_on_stop(
     gateway = server.gateway
     device = await connect_device(server)
     _, started = stick(server, device)
-    await enter_outage(gateway, redis)
-    await gateway.heartbeat_round()
+    await enter_outage(gateway)
+    await recover(gateway)
     await asyncio.wait_for(started.wait(), 2)
     [task] = gateway._socket_tasks
     began = time.monotonic()

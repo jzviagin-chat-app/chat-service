@@ -8,6 +8,7 @@ for the test run.
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from chat_service.config import get_settings
+from chat_service.core.redis_manager import RedisManagerError
 from chat_service.gateway.hub import Gateway
 from chat_service.server import websocket_limits
 
@@ -345,11 +347,34 @@ async def eventually(check: Callable[[], Awaitable[bool]], wait: float = 3.0) ->
         await asyncio.sleep(0.02)
 
 
-async def enter_outage(gateway: Gateway, redis: Redis) -> None:
-    """Put the gateway in outage mode the way production does with Redis up: a read finds the
-    revoked:synced marker missing. The marker is put back right away, so Redis calls keep working;
-    outage mode stays on until a heartbeat round ends it (R8)."""
-    await redis.delete(SYNCED_MARKER)
-    await gateway.revoked_round()  # one MGET, which reads the marker
-    await redis.set(SYNCED_MARKER, "1")
+# Nothing listens on port 1: every command fails at once ("connection refused").
+DEAD_REDIS_URL = "redis://127.0.0.1:1/15"
+
+
+def dead_redis() -> Redis:
+    return Redis.from_url(DEAD_REDIS_URL, socket_connect_timeout=0.2, socket_timeout=0.2)
+
+
+async def enter_outage(gateway: Gateway) -> None:
+    """Put the gateway in outage mode: failed calls open its RedisManager (R8). Redis itself
+    stays up, so the manager's probe can close it again (`recover`, or its own loop after
+    OUTAGE_HEARTBEAT_INTERVAL_SECONDS)."""
+    manager = gateway.redis
+    good = manager.client
+    manager.client = dead_redis()
+    try:
+        while not manager.is_open:
+            with contextlib.suppress(RedisManagerError):
+                await manager.get("any")
+    finally:
+        manager.client = good
     assert gateway.outage
+
+
+async def recover(gateway: Gateway) -> None:
+    """Redis is back: the manager's probe round closes it, then a heartbeat round (which the
+    gateway also starts on its own) ends outage mode if the marker is there and every conn: key
+    was written."""
+    await gateway.redis.probe_round()
+    assert not gateway.redis.is_open
+    await gateway.heartbeat_round()

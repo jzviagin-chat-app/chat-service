@@ -103,7 +103,7 @@ async def test_metrics_count_sockets_closes_hits_refusals_and_fetches(
 
 
 async def test_metrics_show_outage_mode(start_server: StartServer) -> None:
-    from tests.test_registry import dead_redis
+    from tests.conftest import dead_redis
 
     server = await start_server()
     gateway = server.gateway

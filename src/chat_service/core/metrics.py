@@ -44,8 +44,12 @@ REFUSED_FRAMES = Counter(
 REDIS_OUTAGE = Gauge("gateway_redis_outage", "1 while the gateway is in Redis outage mode")
 BREAKER_OPENINGS = Counter(
     "gateway_breaker_openings_total",
-    "Redis outage mode starts, by trigger (connection, failures, marker, probe_lost)",
+    "Redis outage mode starts, by trigger (connection, failures, probe_lost)",
     ["trigger"],
+)
+REVOKED_MARKER_MISSING = Gauge(
+    "gateway_revoked_marker_missing",
+    "1 while the last read of auth-service's revoked:synced marker found it missing",
 )
 JWKS_FETCHES = Counter(
     "gateway_jwks_fetches_total",
