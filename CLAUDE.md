@@ -70,18 +70,12 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
 - Only rebuildable state in Redis. Never log message contents, tokens or phone numbers.
 - Retry the first Cassandra/Redis connection: new pods are blocked by the NetworkPolicy for a few seconds.
 - Deploys: merging to `main` builds the image and opens a "Deploy chat-service" PR in chat-infra.
-- **A component with state owns its decisions; callers only report what happened.** E.g. a circuit breaker:
-  every call goes through `breaker.call(fn)` (skip if open, timeout, catch the known exceptions, count
-  failures), and special cases are reported as fixed events (`breaker.report(Event.MARKER_MISSING)`); the
-  breaker alone decides to open or close. No public `trip()` / `close()` that callers flip by hand.
-  **To do (debt, before phase 9 step 5):** one `RedisLink` (replacing `gateway/breaker.py` and
-  `gateway/channel.py`) owns the outage state (open/closed), the pub/sub connection (connect, subscribe,
-  reconnect on its own every 3 s) and the probe. Others only report: the registry's Redis calls go through
-  `call(fn)`; the heartbeat reports `MARKER_MISSING` / `KEYS_REWRITTEN`; it emits `recovered` (the hub then
-  sends `resync`). The channel handler becomes a plain `def` (hand off, never await). The heartbeat keeps only
-  `conn:` refreshes, replaced sockets and the marker read; `trip` / `close` / `ensure_subscribed` /
-  `reconnect` / `_wait_for_restart` leave the hub. Same behaviour: the unit tests and the outage e2e must
-  pass unchanged. The chat module's breakers (steps 4–5) start this way.
+- **`async def` only for functions that really wait** (Redis, network, sleep, a lock, awaiting a task).
+  Everything that returns right away is a plain `def`: state reads, registering listeners, event callbacks,
+  handing work off with `spawn` / a task (e.g. the holder-channel handler and the Redis state handler).
+- **Infrastructure managers are generic** (e.g. `core/redis_manager.py`): no business logic, no keys or
+  devices; they own their own state (open/closed, connections, probes) and decide it alone. Others call
+  their generic API and make the business decisions (e.g. the gateway decides outage mode).
 
 ## Keeping the design current
 If a change affects another service, a contract (WebSocket messages, Redis keys/channels, token use), the chat

@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     # registry conn:<device_id>, the holder channels, auth's revoked:device:<id> keys.
     shared_redis_url: RedisUrl
     redis_timeout_seconds: PositiveFloat = 0.5  # per call: a dead or hung Redis fails fast
-    breaker_failure_threshold: PositiveInt = 3  # failed Redis calls in a row that open the breaker
+    breaker_failure_threshold: PositiveInt = 3  # failed Redis calls in a row: RedisManager opens
     redis_startup_timeout_seconds: PositiveFloat = 60.0  # NetworkPolicy delay for a new pod
 
     # ---- access tokens (issued by auth-service, ARCHITECTURE.md §5.1) ----
@@ -63,11 +63,13 @@ class Settings(BaseSettings):
     auth_timeout_seconds: PositiveFloat = 5.0  # first `auth` frame due within this
     max_unauthenticated: PositiveInt = 1000  # sockets per pod still waiting for their `auth`
     conn_ttl_seconds: PositiveInt = 90  # conn:<device_id> expiry; the heartbeat refreshes it
-    # 10 s: a silently dead listener is found within ~20 s (the next round checks the probe, R8.5)
+    # The gateway's conn: heartbeat and the RedisManager's probe. 10 s: a silently dead pub/sub
+    # connection is found within ~20 s (the next probe round checks the probe, R8.5).
     heartbeat_interval_seconds: PositiveFloat = 10.0
-    outage_heartbeat_interval_seconds: PositiveFloat = 3.0  # while the breaker is open
-    # ...and for this long after it closed, so sockets that joined during the closing round get
-    # their conn: key within seconds (their own write was skipped while the breaker was open).
+    # In outage mode / while the RedisManager is open (also its pub/sub reconnect interval)...
+    outage_heartbeat_interval_seconds: PositiveFloat = 3.0
+    # ...and for this long after it ended, so sockets that joined during the closing round get
+    # their conn: key within seconds (their own write was skipped while Redis was unavailable).
     recovery_fast_heartbeat_seconds: PositiveFloat = 30.0
     revoked_check_interval_seconds: PositiveFloat = 60.0  # the one-MGET check of all sockets
     renewal_grace_seconds: PositiveFloat = 30.0  # after auth_required, until close 4003

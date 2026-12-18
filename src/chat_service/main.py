@@ -10,16 +10,14 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 
 from chat_service.api import health
 from chat_service.chat.stub import ChatStub
-from chat_service.config import get_settings
+from chat_service.config import Settings, get_settings
 from chat_service.core import tracing
 from chat_service.core.logging import setup_logging
 from chat_service.core.metrics import MetricsServer
+from chat_service.core.redis_manager import RedisManager
 from chat_service.gateway import routes
 from chat_service.gateway.hub import Gateway
 from chat_service.gateway.tokens import Jwks, TokenVerifier
@@ -32,6 +30,19 @@ def make_jwks_transport() -> httpx.AsyncBaseTransport | None:
     return None
 
 
+def make_redis_manager(settings: Settings) -> RedisManager:
+    """The one RedisManager of the process (SHARED_REDIS_URL), with the gateway's timers."""
+    return RedisManager(
+        settings.shared_redis_url,
+        call_timeout_seconds=settings.redis_timeout_seconds,
+        failure_threshold=settings.breaker_failure_threshold,
+        startup_timeout_seconds=settings.redis_startup_timeout_seconds,
+        probe_interval_seconds=settings.heartbeat_interval_seconds,
+        outage_probe_interval_seconds=settings.outage_heartbeat_interval_seconds,
+        recovery_fast_probe_seconds=settings.recovery_fast_heartbeat_seconds,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Runs once per process: code before `yield` at startup, after `yield` at shutdown."""
@@ -39,17 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     provider = tracing.make_tracer_provider(settings)
     if provider is not None:
         tracing.instrument_redis(provider)  # before the Redis client is created
-    # Connects lazily (on the first command). The socket timeouts are the per-call timeout
-    # (500 ms): a dead or hung Redis fails fast. `retry=Retry(NoBackoff(), 0)` turns off
-    # redis-py's own retries (by default 3, with backoff): the gateway decides what to retry
-    # (docs/GATEWAY.md R8), and every attempt must reach the circuit breaker.
-    redis = Redis.from_url(
-        settings.shared_redis_url,
-        decode_responses=True,
-        socket_timeout=settings.redis_timeout_seconds,
-        socket_connect_timeout=settings.redis_timeout_seconds,
-        retry=Retry(NoBackoff(), 0),
-    )
+    redis = make_redis_manager(settings)
     http = httpx.AsyncClient(timeout=settings.jwks_timeout_seconds, transport=make_jwks_transport())
     jwks = Jwks(
         http,
@@ -67,14 +68,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     metrics_server = MetricsServer.start(settings.metrics_port)
     app.state.metrics_port = metrics_server.port  # the real one when METRICS_PORT=0
     try:
-        await gateway.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
+        await redis.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
+        gateway.start()
         log.info("started", extra={"environment": settings.environment})
         yield
         await gateway.stop()
     finally:
         await metrics_server.stop()
         await http.aclose()
-        await redis.aclose()
+        await redis.stop()  # unsubscribes, closes the client
         if provider is not None:
             await tracing.shutdown(provider)  # send the spans still waiting
     log.info("stopped")

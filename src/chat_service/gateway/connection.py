@@ -329,7 +329,7 @@ class DeviceSocket:
             if not just_required:
                 await self.send(protocol.AUTH_REQUIRED_FRAME)
             return
-        if self._gw.registry.outage and self._too_old_for_outage(self.claims):
+        if self._gw.outage and self._too_old_for_outage(self.claims):
             REFUSED_FRAMES.labels("auth_required").inc()
             await self._require_renewal()
             return
@@ -385,7 +385,7 @@ class DeviceSocket:
             REVOKED_HITS.labels("renewal").inc()
             await self.sign_out()
             return
-        if self._gw.registry.outage and self._too_old_for_outage(claims):
+        if self._gw.outage and self._too_old_for_outage(claims):
             # Renewed with a token that is already too old to be forwarded for (R8.3), e.g. the
             # same one again: auth_ok would only lead to the next auth_required. Not accepted;
             # the grace timer keeps running (started now if it wasn't).

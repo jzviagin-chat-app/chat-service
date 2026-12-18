@@ -31,7 +31,7 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 | Frame | Meaning |
 |---|---|
 | `{"type":"auth_ok","exp":<unix seconds>}` | Token accepted (connect or renewal); `exp` is the token's |
-| `{"type":"auth_required"}` | The token expired (or is too old during a Redis outage, R8). The app must renew whenever it gets this: a fresh `auth` within 30 s, else 4003. The breaker's recovery doesn't cancel it (intended) |
+| `{"type":"auth_required"}` | The token expired (or is too old during a Redis outage, R8). The app must renew whenever it gets this: a fresh `auth` within 30 s, else 4003. The end of outage mode doesn't cancel it (intended) |
 | `{"type":"signed_out"}` | The device is signed out; the socket closes with 4004 |
 | `{"type":"upgrade_required","min_protocol":1}` | Unsupported `protocol`; closes with 4005 |
 | `{"type":"resync"}` | Live pushes may have been missed (after a Redis outage): sync from the cursor |
@@ -94,8 +94,8 @@ frame that had one.
    only if this socket is still the pod's current socket for the device).
 4. The gateway subscribes to `gateway:<gateway_id>`. Messages: see §4. `close_device` for a device we
    hold → `signed_out`, close 4004; for one we don't hold → ignored. Other types and malformed messages
-   are ignored (logged at debug). A lost connection opens the circuit breaker (R8); the heartbeat then
-   makes it subscribe again.
+   are ignored (logged at debug). The subscription is held by the RedisManager (R8), which reconnects on
+   its own; the gateway's listener is a plain function that hands work to a task and never waits.
 5. **The background loops never wait on a phone.** What the heartbeat (`resync`, closing a replaced
    socket), the per-minute revoked sweep (`signed_out`) and the holder channel (`close_device`) send to
    a socket runs in a task of its own, one per socket, with its steps in order (e.g. `signed_out`, then
@@ -166,71 +166,71 @@ frame that had one.
    The socket stays open.
 4. `/healthz` answers 503 while the chat module reports unhealthy.
 
-### R8. Redis outage mode: a circuit breaker (decided 2026-12-16)
-Every Redis call goes through one circuit breaker (`gateway/breaker.py`). Outage mode = the breaker is
-open.
-1. **It opens** on the first of:
-   - `connection`: the pub/sub connection for `gateway:<id>` breaks (opens at once);
+### R8. Redis outage mode (decided 2026-12-16; refactored 2026-12-18)
+Every Redis call goes through one `RedisManager` (`core/redis_manager.py`): generic infrastructure that
+owns the client, an open/closed state ("is Redis reachable"), the pub/sub connection and a probe, and
+knows nothing about devices or keys. The gateway (`gateway/hub.py`) decides **outage mode = the manager
+is open OR `revoked:synced` is missing**.
+1. **The manager opens** on the first of:
+   - `connection`: the pub/sub connection breaks (opens at once);
    - `failures`: `BREAKER_FAILURE_THRESHOLD` (3) consecutive Redis calls fail; a success resets the count;
-   - `probe_lost`: the probe the previous heartbeat published on `gateway:<id>` never reached our listener
-     (item 5): its connection is dead, sign-out pushes may have been missed;
-   - `marker`: `revoked:synced` is missing (ARCHITECTURE §5.1: Redis lost its data, the revoked list
-     can't be trusted). It is read in the same call as each revoked check: `MGET revoked:device:<did>
-     revoked:synced` on connect, renewal and frames, and added to the per-minute `MGET`; no extra round
-     trip. A missing marker opens it whatever the cause, including auth-service or Postgres being down:
-     the owner accepts that users aren't served then.
+   - `probe_lost`: the probe it published on `gateway:<id>` never arrived (item 5): the connection is
+     dead, sign-out pushes may have been missed.
+
+   **Outage mode also starts** with `marker`: `revoked:synced` is missing (ARCHITECTURE §5.1: Redis lost
+   its data, the revoked list can't be trusted). It is read in the same call as each revoked check:
+   `MGET revoked:device:<did> revoked:synced` on connect, renewal and frames, added to the per-minute
+   `MGET` and to the heartbeat's batch; no extra round trip. A missing marker starts it whatever the
+   cause, including auth-service or Postgres being down: the owner accepts that users aren't served then.
 2. **Timeouts and retry:** each Redis call has a `REDIS_TIMEOUT_SECONDS` (0.5) timeout (redis-py's own
    retries are off). Checks made for a device (the revoked check on connect, renewal and each frame)
    retry once; if both attempts fail the check accepts (§5.1); both attempts count toward the 3.
    Background loops (heartbeat, per-minute sweep) don't retry; a failure counts once. Writes for a
    device (`conn:` on connect, the compare-and-delete on close) are tried once: the heartbeat rewrites
    `conn:`, and a stale one expires within 90 s.
-3. **While open:** Redis calls are skipped (they fail at once, no timeout wait). New sockets are accepted
-   (their `conn:` is written by the heartbeat). Revoked checks accept. A frame to forward whose token
-   `iat` is older than `OUTAGE_TOKEN_MAX_AGE` (120 s) is not forwarded: `auth_required` and the R3.2
-   grace timer (an honest app renews through auth-service, which needs only Postgres; a revoked device
-   can't); a renewal with such a token gets `auth_required` too (R3.4). The heartbeat runs every
-   `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3) instead of 10 s; it is the only probe (no half-open state). A pending `auth_required` stays pending after the breaker closes:
-   the app must still renew (intended).
-4. **It closes** when one heartbeat sees all of these: the listener subscribed (the heartbeat asks it to,
-   and waits up to 1 s), the round's own probe received by it (waiting up to `REDIS_TIMEOUT_SECONDS`),
-   every socket's `conn:` rewritten by the heartbeat script, and the marker present. A round that opened
-   the breaker (a lost probe) doesn't close it: a later one does. Then `{"type":"resync"}` goes to every
-   connected device, once per outage, and the heartbeat stays at 3 s for `RECOVERY_FAST_HEARTBEAT_SECONDS`
-   (30) more, then goes back to 10 s; if the breaker opens again meanwhile, that window is cancelled. Why:
-   a socket that connected while the closing round was waiting for Redis (after its snapshot) skipped its
-   `conn:` write because the breaker was still open; the next 3 s round writes it.
-5. **The probe: every heartbeat checks the listener end to end.** Each round publishes
-   `{"type":"probe","id":"<new random id>"}` on our own channel, in the heartbeat's pipeline (through the
-   breaker). The listener records the id of the last probe it received; probes are internal: never
-   forwarded, never handled as other channel messages. At the start of the next round, if that probe
-   hasn't arrived (it gets up to `REDIS_TIMEOUT_SECONDS` more; normally it takes milliseconds), the
-   listener drops its connection, subscribes on a new one, and the breaker opens (`probe_lost`). Why not
-   `PUBSUB NUMSUB`: it only reports what Redis believes; a connection that a firewall or NAT dropped
-   silently still counts there while pushes vanish. One lost probe is enough: TCP loses nothing on a
-   healthy connection.
-   - The listener counts as subscribed only once Redis's confirmation of its `SUBSCRIBE` for our channel
-     arrives (sending the command isn't enough). A probe is expected back only if the listener was
-     confirmed subscribed when it was published, so a probe sent before Redis registered the
-     subscription can never count as lost. It counts as lost only if the listener is still on that same
-     subscription: a listener that already noticed its own Redis error (and reconnected, or is
-     reconnecting) is left alone.
-   - With the 10 s heartbeat, a listener that died silently is found within about 20 s (the probe of
-     one round is checked by the next).
+3. **While the manager is open,** calls are skipped (they fail at once, no timeout wait). **In outage
+   mode** new sockets are accepted (their `conn:` is written by the heartbeat); revoked checks accept
+   while Redis is unavailable. A frame to forward whose token `iat` is older than
+   `OUTAGE_TOKEN_MAX_AGE` (120 s) is not forwarded: `auth_required` and the R3.2 grace timer (an honest
+   app renews through auth-service, which needs only Postgres; a revoked device can't); a renewal with
+   such a token gets `auth_required` too (R3.4). The gateway's heartbeat runs every
+   `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3) instead of 10 s. A pending `auth_required` stays pending after
+   outage mode ends: the app must still renew (intended).
+4. **The manager closes only by itself,** in a probe round, when all of these hold: subscribed (Redis
+   confirmed the `SUBSCRIBE`), the round's own probe received (waiting up to `REDIS_TIMEOUT_SECONDS`) and
+   its `PUBLISH` succeeded. A round that opened it (a lost probe) doesn't close it: a later one does.
+   **Outage mode ends** when the manager is closed and a heartbeat round sees the marker and rewrote every
+   socket's `conn:` (when the manager closes, the gateway runs that round at once). Then
+   `{"type":"resync"}` goes to every connected device, once per outage, and the heartbeat stays at 3 s for
+   `RECOVERY_FAST_HEARTBEAT_SECONDS` (30) more, then goes back to 10 s; if outage mode starts again
+   meanwhile, that window is cancelled. Why: a socket that connected while Redis was unavailable, after
+   the ending round's snapshot, skipped its own `conn:` write; the next 3 s round writes it.
+5. **The probe checks the pub/sub connection end to end.** The manager publishes
+   `{"type":"probe","id":"<new random id>"}` on our own channel every `HEARTBEAT_INTERVAL_SECONDS` (10),
+   every 3 s while open and for 30 s after closing (switching to 3 s at once when it opens). Probes are
+   internal: never passed to listeners. At the start of the next round, if that probe hasn't arrived (it
+   gets up to `REDIS_TIMEOUT_SECONDS` more; normally it takes milliseconds), the manager drops the
+   connection, subscribes on a new one, and opens (`probe_lost`). Why not `PUBSUB NUMSUB`: it only
+   reports what Redis believes; a connection that a firewall or NAT dropped silently still counts there
+   while pushes vanish. One lost probe is enough: TCP loses nothing on a healthy connection.
+   - Subscribed means Redis's confirmation of the `SUBSCRIBE` arrived (sending the command isn't
+     enough). A probe is expected back only if it was published on a confirmed subscription, and counts
+     as lost only if the connection is still on that same subscription (one that already failed and
+     reconnected is left alone).
+   - With the 10 s interval, a connection that died silently is found within about 20 s.
    - A failed `PUBLISH` counts as a normal failure; there is then no probe to check in the next round.
-   - A failed heartbeat only counts toward the 3 failures: the listener reconnects on its own Redis
-     errors and on a lost probe, never because a heartbeat failed.
-6. **The listener never stops silently:** a Redis error is logged and opens the breaker (`connection`),
-   and the listener reconnects when the heartbeat asks. Any other error (also while closing a
-   connection) is logged with its traceback (never the message); a message that caused it is skipped,
-   and listening goes on after a 1 s pause, so a repeating error can't spin; the breaker is not opened
-   for it.
+   - A failed heartbeat (the gateway's `conn:` batch) only counts toward the 3 failures.
+6. **The manager never stops silently:** a pub/sub Redis error is logged, opens it (`connection`), and it
+   reconnects on its own every `OUTAGE_HEARTBEAT_INTERVAL_SECONDS` (3). Any other error in its loops is
+   logged (type and location only, never a message) and the loop goes on after a 1 s pause, so a
+   repeating error can't spin. A listener that raises is logged the same way and skipped; the message is
+   never logged.
 
 ### R9. Startup and shutdown
 1. Startup retries the first Redis connection (`PING`) for up to `REDIS_STARTUP_TIMEOUT_SECONDS` (60),
    then fails (the pod exits and Kubernetes restarts it).
-2. Shutdown: every socket closed with 1012, their `conn:` keys compare-and-deleted, the channel
-   unsubscribed. (uvicorn also closes open WebSockets with 1012 when it stops.)
+2. Shutdown: every socket closed with 1012, their `conn:` keys compare-and-deleted, then the
+   RedisManager unsubscribes and closes its client. (uvicorn also closes open WebSockets with 1012 when it stops.)
 
 ### R10. Observability
 1. Prometheus metrics on a separate port, `METRICS_PORT` (9100), at any path (`/metrics` by
@@ -239,8 +239,9 @@ open.
    `gateway_closes_total{code}` (codes we close with; `client` when the app closed),
    `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
-   `auth_required`), `gateway_redis_outage` (0/1: the breaker is open),
-   `gateway_breaker_openings_total{trigger}` (`connection`, `failures`, `marker`, `probe_lost`),
+   `auth_required`), `gateway_redis_outage` (0/1: outage mode, R8),
+   `gateway_breaker_openings_total{trigger}` (outage mode starts: `connection`, `failures`, `probe_lost`
+   from the RedisManager, `marker` from the gateway; only the first trigger of an outage counts),
    `gateway_jwks_fetches_total{outcome}` (`ok`,
    `error`). Labels hold fixed values only.
 2. Tracing (only with `OTEL_EXPORTER_OTLP_ENDPOINT`): one span per parsed frame, named after its type
@@ -274,14 +275,14 @@ every other type gets `[]`. `healthy()` is always true.
 |---|---|---|
 | `conn:<device_id>` | the holder's gateway id, `EX 90`, refreshed every 10 s | the gateway |
 | `revoked:device:<device_id>` | `"1"`; exists = signed out | auth-service (read only here) |
-| `revoked:synced` | `"1"`, rewritten every minute; missing = Redis lost its data: the breaker opens (R8) | auth-service (read only here) |
+| `revoked:synced` | `"1"`, rewritten every minute; missing = Redis lost its data: outage mode (R8) | auth-service (read only here) |
 | channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
 
 Channel messages:
 - `{"type":"close_device","device_id":"<id>"[,"traceparent":"…"]}`: sign the device out (from auth).
 - `{"type":"deliver",...}`: later (step 5); ignored for now.
-- `{"type":"probe","id":"<random id>"}`: published by this gateway itself, to itself, in every heartbeat
-  (R8.5). Internal: no other service sends it.
+- `{"type":"probe","id":"<random id>"}`: published by this pod's RedisManager, to itself (R8.5).
+  Internal: no other service sends it.
 
 ## 5. Out of scope for now
 - `deliver` messages and the sync protocol (step 5), the real chat module.

@@ -41,12 +41,10 @@ REFUSED_FRAMES = Counter(
     "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required)",
     ["reason"],
 )
-REDIS_OUTAGE = Gauge(
-    "gateway_redis_outage", "1 while the Redis circuit breaker is open (outage mode)"
-)
+REDIS_OUTAGE = Gauge("gateway_redis_outage", "1 while the gateway is in Redis outage mode")
 BREAKER_OPENINGS = Counter(
     "gateway_breaker_openings_total",
-    "Redis circuit breaker openings, by trigger (connection, failures, marker, probe_lost)",
+    "Redis outage mode starts, by trigger (connection, failures, marker, probe_lost)",
     ["trigger"],
 )
 JWKS_FETCHES = Counter(

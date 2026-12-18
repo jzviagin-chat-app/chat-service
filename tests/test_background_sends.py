@@ -16,6 +16,7 @@ from tests.conftest import (
     Device,
     Server,
     StartServer,
+    enter_outage,
     eventually,
     needs_redis,
     recv,
@@ -62,14 +63,14 @@ async def test_a_stuck_socket_doesnt_hold_up_the_loops_and_is_dropped(
     await asyncio.wait_for(started.wait(), 2)
     assert await closed_by_server(other, wait=1)  # handled while the stuck send still hangs
 
-    # The heartbeat (closing the breaker sends resync) and the sweep return at once.
-    gateway.breaker.trip("marker")
+    # The heartbeat (ending outage mode sends resync) and the sweep return at once.
+    await enter_outage(gateway, redis)
     began = time.monotonic()
     await gateway.heartbeat_round()
     await redis.set(f"revoked:device:{stuck.device_id}", "1")
     await gateway.revoked_round()
     assert time.monotonic() - began < 1.0
-    assert not gateway.breaker.open
+    assert not gateway.outage
 
     # After the timeout the stuck socket is dropped: the gateway forgets it.
     async def dropped() -> bool:
@@ -81,27 +82,27 @@ async def test_a_stuck_socket_doesnt_hold_up_the_loops_and_is_dropped(
 
 
 async def test_a_stuck_resync_drops_the_socket_after_the_timeout(
-    start_server: StartServer, connect_device: Connect
+    start_server: StartServer, connect_device: Connect, redis: Redis
 ) -> None:
     server = await start_server(BACKGROUND_SEND_TIMEOUT_SECONDS="0.3")
     gateway = server.gateway
     device = await connect_device(server)
     sock, started = stick(server, device)
-    gateway.breaker.trip("marker")
-    await gateway.heartbeat_round()  # closes the breaker; the resync hangs
+    await enter_outage(gateway, redis)
+    await gateway.heartbeat_round()  # ends outage mode; the resync hangs
     await asyncio.wait_for(started.wait(), 2)
     assert await closed_by_server(device)
     assert sock.close_code == 1013
 
 
 async def test_sends_still_running_are_cancelled_on_stop(
-    start_server: StartServer, connect_device: Connect
+    start_server: StartServer, connect_device: Connect, redis: Redis
 ) -> None:
     server = await start_server(BACKGROUND_SEND_TIMEOUT_SECONDS="60")
     gateway = server.gateway
     device = await connect_device(server)
     _, started = stick(server, device)
-    gateway.breaker.trip("marker")
+    await enter_outage(gateway, redis)
     await gateway.heartbeat_round()
     await asyncio.wait_for(started.wait(), 2)
     [task] = gateway._socket_tasks

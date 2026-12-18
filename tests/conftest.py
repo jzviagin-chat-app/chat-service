@@ -172,7 +172,7 @@ def fake_auth(monkeypatch: pytest.MonkeyPatch) -> FakeAuth:
 @pytest.fixture
 async def redis() -> AsyncIterator[Redis]:
     """A client on the test db, wiped before the test. The revoked:synced marker is set, as
-    auth-service keeps it in production (missing = the gateway's breaker opens)."""
+    auth-service keeps it in production (missing = gateway outage mode)."""
     r = Redis.from_url(_TEST_REDIS, decode_responses=True)
     await r.flushdb()
     await r.set(SYNCED_MARKER, "1")
@@ -249,13 +249,17 @@ async def start_server(
         port = server.servers[0].sockets[0].getsockname()[1]
         running = Server(app, f"ws://127.0.0.1:{port}/ws", f"http://127.0.0.1:{port}", server, task)
         servers.append(running)
-        await asyncio.wait_for(running.gateway.channel.subscribed.wait(), timeout=5)
+        await eventually(lambda: _subscribed(running), wait=5)
         return running
 
     yield start
     for running in servers:
         if not running.task.done():
             await running.stop()
+
+
+async def _subscribed(server: Server) -> bool:
+    return server.gateway.redis.is_subscribed
 
 
 @pytest.fixture
@@ -339,3 +343,13 @@ async def eventually(check: Callable[[], Awaitable[bool]], wait: float = 3.0) ->
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached in time")
         await asyncio.sleep(0.02)
+
+
+async def enter_outage(gateway: Gateway, redis: Redis) -> None:
+    """Put the gateway in outage mode the way production does with Redis up: a read finds the
+    revoked:synced marker missing. The marker is put back right away, so Redis calls keep working;
+    outage mode stays on until a heartbeat round ends it (R8)."""
+    await redis.delete(SYNCED_MARKER)
+    await gateway.revoked_round()  # one MGET, which reads the marker
+    await redis.set(SYNCED_MARKER, "1")
+    assert gateway.outage

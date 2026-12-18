@@ -1,12 +1,18 @@
-"""The gateway as a whole: every socket of this pod, the registry loops and the holder channel.
+"""The gateway as a whole: every socket of this pod, the registry loops, the holder channel and
+outage mode.
 
   serve(websocket)   the /ws route hands each new socket here (gateway/connection.py serves it)
-  heartbeat loop     every 10 s (3 s while the Redis breaker is open, and for 30 s after it closed):
-                     conn:<did> refreshed for every socket (R2.2); publishes a probe on our own
-                     channel and checks that the previous one reached our listener; the breaker's
-                     only probe, and what closes it (R8)
+  heartbeat loop     every 10 s (3 s in outage mode, and for 30 s after it ended): conn:<did>
+                     refreshed for every socket and the revoked:synced marker read, in one round
+                     trip (R2.2)
   revoked loop       every 60 s: ONE MGET of all sockets' revoked:device:<did> keys (R4.3)
-  holder channel     gateway:<id>: close_device from auth-service (R2.4)
+  holder channel     gateway:<id>, through the RedisManager: close_device from auth-service (R2.4)
+  outage mode        R8: on when the RedisManager opens or the marker is missing; off when the
+                     manager is closed and a heartbeat round sees the marker and rewrote every
+                     conn: key. Then every socket gets one `resync`.
+
+Redis itself (open/closed, the pub/sub connection, the probe) is the RedisManager's
+(core/redis_manager.py); the hub only listens to it and calls it.
 
 The loops never wait on a phone: what they send to a socket (resync, signed_out, replaced) runs in
 a task of its own (`spawn`), dropped after BACKGROUND_SEND_TIMEOUT_SECONDS (R2.5).
@@ -16,27 +22,23 @@ list of frame dicts out (docs/GATEWAY.md §3).
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import time
-import uuid
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry.trace import SpanKind, Tracer
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from redis.asyncio import Redis
-from redis.exceptions import RedisError
 from starlette.websockets import WebSocket
 
 from chat_service.config import Settings
 from chat_service.core.logging import exception_summary
-from chat_service.core.metrics import OPEN_SOCKETS, REVOKED_HITS
+from chat_service.core.metrics import BREAKER_OPENINGS, OPEN_SOCKETS, REDIS_OUTAGE, REVOKED_HITS
+from chat_service.core.redis_manager import RedisManager
 from chat_service.gateway import protocol
-from chat_service.gateway.breaker import RedisBreaker
-from chat_service.gateway.channel import HolderChannel
 from chat_service.gateway.connection import DeviceSocket
 from chat_service.gateway.protocol import Close, Error
 from chat_service.gateway.registry import Heartbeat, Registry, channel
@@ -50,53 +52,51 @@ _SPAN_NAME = re.compile(r"[a-z_]{1,32}")
 Handler = Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]]]]
 
 
-@dataclass(frozen=True)
-class SentProbe:
-    """A probe the heartbeat published while the listener was subscribed (subscription number
-    `subscription`): the next round checks that it arrived."""
-
-    id: str
-    subscription: int
-
-
-class RedisUnavailableAtStartup(RuntimeError):
-    """Redis didn't answer within REDIS_STARTUP_TIMEOUT_SECONDS: the pod stops (and restarts)."""
-
-
 class Gateway:
     def __init__(
         self,
         settings: Settings,
-        redis: Redis,
+        redis: RedisManager,
         verifier: TokenVerifier,
         handler: Handler,
         tracer: Tracer,
     ) -> None:
         self.settings = settings
+        self.redis = redis
         self.verifier = verifier
         self.handler = handler
         self.tracer = tracer
         self.gateway_id = settings.pod_name
-        self.breaker = RedisBreaker(settings.breaker_failure_threshold)
-        self.registry = Registry(redis, self.gateway_id, settings.conn_ttl_seconds, self.breaker)
-        self.channel = HolderChannel(
-            redis, channel(self.gateway_id), self._on_channel_message, self._on_channel_failure
+        self.registry = Registry(
+            redis, self.gateway_id, settings.conn_ttl_seconds, self._on_marker_missing
         )
         self.sockets: dict[str, DeviceSocket] = {}  # authenticated, by device id
         self._all: set[DeviceSocket] = set()  # every open socket, authenticated or not
         self.unauthenticated = 0
         self._loops: list[asyncio.Task[None]] = []
-        # The loops' sends still running (spawn). Referenced here: asyncio keeps only a weak
-        # reference to a task, so an unreferenced one could be garbage-collected midway.
+        # Tasks started from plain-def callbacks or loops (spawn, a heartbeat round right after
+        # Redis recovered). Referenced here: asyncio keeps only a weak reference to a task, so an
+        # unreferenced one could be garbage-collected midway.
         self._socket_tasks: set[asyncio.Task[None]] = set()
+        self._round_tasks: set[asyncio.Task[None]] = set()
+        self._outage = False
+        self._outage_started = asyncio.Event()  # wakes the heartbeat loop up to switch to 3 s
         self.fast_heartbeat_until = 0.0  # monotonic time; the 30 s of 3 s rounds after recovery
-        self.sent_probe: SentProbe | None = None  # the last round's probe, checked by the next one
+        REDIS_OUTAGE.set(0)
+
+    @property
+    def outage(self) -> bool:
+        """Outage mode (R8): revoked devices can't be seen, the outage rules apply."""
+        return self._outage
 
     # ---- lifecycle ----
 
-    async def start(self) -> None:
-        await self._wait_for_redis()
-        self.channel.start()
+    def start(self) -> None:
+        """Listen to the RedisManager (already started by main.py), subscribe to our channel and
+        start the loops. Plain def: it only registers and starts tasks, nothing to wait for."""
+        self.redis.on_state_changed(self._on_redis_state)
+        self.redis.on_message(self._on_channel_message)
+        self.redis.subscribe(channel(self.gateway_id))
         self._loops = [
             asyncio.create_task(self._heartbeat_loop()),
             asyncio.create_task(
@@ -104,26 +104,13 @@ class Gateway:
             ),
         ]
 
-    async def _wait_for_redis(self) -> None:
-        """New pods are blocked by the NetworkPolicy for a few seconds: retry the first contact."""
-        deadline = time.monotonic() + self.settings.redis_startup_timeout_seconds
-        while True:
-            try:
-                await self.registry.ping()
-                return
-            except RedisError as e:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RedisUnavailableAtStartup("Redis (SHARED_REDIS_URL) unreachable") from e
-                log.warning("waiting for redis", extra={"error": type(e).__name__})
-                await asyncio.sleep(min(1.0, remaining))
-
     async def stop(self) -> None:
-        """Close every socket with 1012, remove their conn: keys, unsubscribe (R9.2)."""
+        """Close every socket with 1012 and remove their conn: keys (R9.2). The channel is
+        unsubscribed by the RedisManager's stop, after this."""
         for loop in self._loops:
             loop.cancel()
         await asyncio.gather(*self._loops, return_exceptions=True)
-        tasks = list(self._socket_tasks)
+        tasks = list(self._socket_tasks | self._round_tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -132,7 +119,6 @@ class Gateway:
         for device_id, sock in list(self.sockets.items()):
             if self.forget(sock):
                 await self.registry.release(device_id)
-        await self.channel.stop()
 
     async def serve(self, websocket: WebSocket) -> None:
         await DeviceSocket(websocket, self).run()
@@ -204,48 +190,30 @@ class Gateway:
             log.exception("gateway loop round failed")  # the loop goes on
 
     async def _heartbeat_loop(self) -> None:
-        """Every 10 s; every 3 s while the breaker is open and for 30 s after it closed. When it
-        opens during a 10 s wait, the loop switches to 3 s at once (the first probe comes 3 s
-        after the opening)."""
+        """Every 10 s; every 3 s in outage mode and for 30 s after it ended. When outage mode
+        starts during a 10 s wait, the loop switches to 3 s at once."""
         while True:
-            if self.breaker.open:
-                self.fast_heartbeat_until = 0.0  # opened again: the recovery window is cancelled
-                await asyncio.sleep(self.settings.outage_heartbeat_interval_seconds)
-            elif time.monotonic() < self.fast_heartbeat_until:
+            if self._outage or time.monotonic() < self.fast_heartbeat_until:
                 await asyncio.sleep(self.settings.outage_heartbeat_interval_seconds)
             else:
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
-                        self.breaker.opened.wait(), self.settings.heartbeat_interval_seconds
+                        self._outage_started.wait(), self.settings.heartbeat_interval_seconds
                     )
-                    continue  # it opened: wait 3 s instead
-                except TimeoutError:
-                    pass
+                    continue  # outage mode started: wait 3 s instead
             await self._run_round(self.heartbeat_round)
 
     async def heartbeat_round(self) -> None:
-        """R2.2, and the breaker's probe (R8). It first checks that the previous round's probe
-        reached our listener (else: new connection for the listener, breaker open), then publishes
-        a new probe together with the conn: refreshes and the marker check. While the breaker is
-        open, the round closes it only when all of these hold: the listener subscribed, this
-        round's probe received, every socket's conn: rewritten, the marker present. Then every
-        device gets one `resync`, and the heartbeat stays at 3 s for
-        RECOVERY_FAST_HEARTBEAT_SECONDS."""
-        was_open = self.breaker.open  # a probe lost now opens it; it closes in a later round
-        await self._check_last_probe()
-        if was_open:
-            await self.channel.ensure_subscribed(self.settings.redis_timeout_seconds * 2)
-        probe_id = uuid.uuid4().hex
-        # Only a probe sent while the listener is subscribed is expected back.
-        subscription = self.channel.subscriptions if self.channel.subscribed.is_set() else None
+        """R2.2: conn: rewritten or refreshed for every socket, and the marker read, in one round
+        trip. A socket whose key another gateway holds is closed (replaced). Leaves outage mode
+        when the RedisManager is closed, the marker is there and every key was written: then
+        every device gets one `resync`, and the heartbeat stays at 3 s for
+        RECOVERY_FAST_HEARTBEAT_SECONDS (a socket that connected while Redis was unavailable, after
+        this round's snapshot, had its own conn: write skipped; the next round writes it)."""
         snapshot = dict(self.sockets)
-        result = await self.registry.heartbeat(
-            snapshot, json.dumps({"type": "probe", "id": probe_id})
-        )
+        result = await self.registry.heartbeat(snapshot)
         if result is None:
-            return  # counted as a failure; the listener reconnects only on its own errors
-        if result.probe_published and subscription is not None:
-            self.sent_probe = SentProbe(probe_id, subscription)  # expected back
+            return  # failed or skipped (Redis unavailable): the RedisManager counts it
         for device_id, status in result.statuses.items():
             sock = snapshot[device_id]
             if status is Heartbeat.TAKEN and self.sockets.get(device_id) is sock:
@@ -255,38 +223,10 @@ class Gateway:
                     sock.close(Close.REPLACED, protocol.error(Error.REPLACED), reason="replaced"),
                 )
         if not result.marker:
-            self.breaker.trip("marker")
+            self._enter_outage("marker")
             return
-        if (
-            was_open
-            # this round's probe went out on the listener's current subscription, and arrived:
-            and self.sent_probe == SentProbe(probe_id, self.channel.subscriptions)
-            and result.all_written
-            and await self.channel.wait_for_probe(probe_id, self.settings.redis_timeout_seconds)
-            and self.channel.subscribed.is_set()
-        ):
-            self.breaker.close()
-            self.fast_heartbeat_until = (
-                time.monotonic() + self.settings.recovery_fast_heartbeat_seconds
-            )
-            for sock in list(self.sockets.values()):
-                self.spawn(sock, sock.send(protocol.RESYNC_FRAME))
-
-    async def _check_last_probe(self) -> None:
-        """Did the previous round's probe reach our listener? Normally it arrived within
-        milliseconds; it gets up to REDIS_TIMEOUT_SECONDS more here. Lost while the listener still
-        believes it is subscribed on that same subscription: its connection is dead (sign-out
-        pushes may have been missed), so it gets a new one and the breaker opens."""
-        probe, self.sent_probe = self.sent_probe, None
-        if probe is None:
-            return
-        if await self.channel.wait_for_probe(probe.id, self.settings.redis_timeout_seconds):
-            return
-        if not self.channel.subscribed.is_set() or self.channel.subscriptions != probe.subscription:
-            return  # the listener already knew: it reconnected, or is reconnecting
-        log.warning("channel probe lost")
-        self.channel.reconnect()
-        self.breaker.trip("probe_lost")
+        if self._outage and result.all_written and not self.redis.is_open:
+            self._leave_outage()
 
     async def revoked_round(self) -> None:
         """R4.3: one MGET for every socket of the pod."""
@@ -296,9 +236,49 @@ class Gateway:
             sock = snapshot[device_id]
             self.spawn(sock, sock.sign_out())
 
+    # ---- outage mode (R8) ----
+
+    def _on_redis_state(self, is_open: bool, reason: str) -> None:
+        """RedisManager listener (plain def: hands work off, never waits)."""
+        if is_open:
+            self._enter_outage(reason)
+        else:
+            # Redis is back: check the marker and rewrite every key now, not in up to 3 s.
+            task = asyncio.create_task(self._run_round(self.heartbeat_round))
+            self._round_tasks.add(task)
+            task.add_done_callback(self._round_tasks.discard)
+
+    def _on_marker_missing(self) -> None:
+        """Registry: revoked:synced is missing (Redis lost its data, the list can't be trusted)."""
+        self._enter_outage("marker")
+
+    def _enter_outage(self, trigger: str) -> None:
+        """Only the first trigger of an outage is counted. `trigger`: connection, failures,
+        probe_lost (from the RedisManager) or marker."""
+        if self._outage:
+            return
+        self._outage = True
+        self._outage_started.set()
+        self.fast_heartbeat_until = 0.0  # started again: the recovery window is cancelled
+        BREAKER_OPENINGS.labels(trigger).inc()
+        REDIS_OUTAGE.set(1)
+        log.warning("redis outage: on", extra={"trigger": trigger})
+
+    def _leave_outage(self) -> None:
+        self._outage = False
+        self._outage_started.clear()
+        self.fast_heartbeat_until = time.monotonic() + self.settings.recovery_fast_heartbeat_seconds
+        REDIS_OUTAGE.set(0)
+        log.info("redis outage: off")
+        for sock in list(self.sockets.values()):
+            self.spawn(sock, sock.send(protocol.RESYNC_FRAME))
+
     # ---- the holder channel ----
 
-    async def _on_channel_message(self, data: str) -> None:
+    def _on_channel_message(self, channel_name: str, data: str) -> None:
+        """RedisManager listener (plain def): parse, hand the sign-out to a task, return."""
+        if channel_name != channel(self.gateway_id):
+            return  # another module's channel
         try:
             message = json.loads(data)
         except ValueError:
@@ -324,7 +304,3 @@ class Gateway:
                 return  # not ours (any more): nothing to close
             REVOKED_HITS.labels("push").inc()
             self.spawn(sock, sock.sign_out())
-
-    def _on_channel_failure(self, e: RedisError) -> None:
-        log.warning("channel connection lost", extra={"error": type(e).__name__})
-        self.breaker.trip("connection")

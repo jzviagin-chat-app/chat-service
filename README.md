@@ -25,14 +25,14 @@ src/chat_service/
   main.py          app factory and lifespan; the only place that knows both gateway/ and chat/
   config.py        settings from env vars (every gateway timer and limit is one)
   api/             HTTP routes: health.py (/healthz)
-  core/            plumbing: logging.py (JSON lines), tracing.py, metrics.py (+ the server on 9100)
+  core/            plumbing: logging.py (JSON lines), tracing.py, metrics.py (+ the server on 9100),
+                   redis_manager.py (every Redis call: open/closed state, pub/sub, probe)
   gateway/         the socket layer (docs/GATEWAY.md)
     routes.py        WebSocket /ws
-    hub.py           all sockets of the pod, heartbeat + revoked sweeps, holder channel handling
+    hub.py           all sockets of the pod, heartbeat + revoked sweeps, holder channel, outage mode
     connection.py    one socket: auth, frame loop, renewal/expiry, forwarding
     tokens.py        JWT check, JWKS cache
-    registry.py      Redis: conn:<device>, revoked:device:<device>, outage mode
-    channel.py       subscription to gateway:<pod>
+    registry.py      Redis: conn:<device>, revoked:device:<device>, revoked:synced
     rate_limit.py    token bucket
     protocol.py      frame types, error and close codes
   chat/            the chat module; for now stub.py
@@ -46,7 +46,7 @@ in docs/GATEWAY.md §3, so the gateway can become its own service later.
 It needs Redis (from `compose.yaml`, Docker Desktop running) and auth-service running locally on port
 8000 (for its JWKS and to get a token; see auth-service's README), using the same Redis db as
 `SHARED_REDIS_URL`: auth-service keeps the `revoked:synced` marker there, and without it the gateway's
-circuit breaker stays open (outage mode, docs/GATEWAY.md R8). Without auth-service, set it by hand:
+stays in outage mode (docs/GATEWAY.md R8). Without auth-service, set it by hand:
 `docker compose exec redis redis-cli -n 2 set revoked:synced 1`.
 ```bash
 cd "$(git rev-parse --show-toplevel)"

@@ -1,5 +1,6 @@
-"""Registry, holder channel and sweeps (R2, R4.3), startup and shutdown (R9). The Redis circuit
-breaker (R8) is in test_breaker.py."""
+"""Registry, holder channel and sweeps (R2, R4.3), shutdown (R9). Outage mode (R8) is in
+test_outage.py, the RedisManager itself (startup retry, open/closed, pub/sub, probe) in
+test_redis_manager.py."""
 
 import asyncio
 import json
@@ -7,17 +8,11 @@ import uuid
 from typing import Any
 
 import pytest
-from opentelemetry.trace import NoOpTracer
 from redis.asyncio import Redis
 from websockets.asyncio.client import connect
 
-from chat_service.config import get_settings
-from chat_service.gateway.hub import Gateway, RedisUnavailableAtStartup
-from chat_service.gateway.tokens import Jwks, TokenVerifier
 from tests.conftest import (
-    JWKS_URL,
     Connect,
-    FakeAuth,
     Server,
     StartServer,
     assert_open,
@@ -132,15 +127,15 @@ async def test_the_revoked_sweep_uses_one_mget(
     revoked = await connect_device(server)
     fine = await connect_device(server)
     await redis.set(f"revoked:device:{revoked.device_id}", "1")
-    registry = server.gateway.registry
+    client = server.gateway.redis.client
     calls: list[list[str]] = []
-    original_mget = registry.redis.mget
+    original_mget = client.mget
 
     async def counting_mget(keys: list[str]) -> list[Any]:
         calls.append(keys)
         return await original_mget(keys)
 
-    monkeypatch.setattr(registry.redis, "mget", counting_mget)
+    monkeypatch.setattr(client, "mget", counting_mget)
     await server.gateway.revoked_round()
     assert len(calls) == 1
     assert sorted(calls[0]) == sorted(
@@ -154,59 +149,7 @@ async def test_the_revoked_sweep_uses_one_mget(
     await assert_open(fine.ws)
 
 
-# ---- startup and shutdown (R9) ----
-
-
-def _gateway(redis: Redis, fake_auth: FakeAuth) -> Gateway:
-    import httpx
-
-    settings = get_settings()
-    jwks = Jwks(
-        httpx.AsyncClient(transport=fake_auth.transport()),
-        JWKS_URL,
-        cache_seconds=300,
-        refetch_min_seconds=30,
-    )
-    verifier = TokenVerifier(jwks, issuer="auth-service", leeway_seconds=30)
-
-    async def no_chat(envelope: dict[str, Any]) -> list[dict[str, Any]]:
-        return []
-
-    return Gateway(settings, redis, verifier, no_chat, NoOpTracer())
-
-
-async def test_startup_gives_up_when_redis_never_answers(
-    settings_env: pytest.MonkeyPatch, fake_auth: FakeAuth
-) -> None:
-    settings_env.setenv("REDIS_STARTUP_TIMEOUT_SECONDS", "0.5")
-    gateway = _gateway(dead_redis(), fake_auth)
-    with pytest.raises(RedisUnavailableAtStartup):
-        await gateway.start()
-
-
-async def test_startup_retries_until_redis_answers(
-    settings_env: pytest.MonkeyPatch,
-    fake_auth: FakeAuth,
-    redis: Redis,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings_env.setenv("REDIS_STARTUP_TIMEOUT_SECONDS", "10")
-    settings_env.setenv("POD_NAME", f"test-{uuid.uuid4().hex[:8]}")
-    gateway = _gateway(redis, fake_auth)
-    attempts = 0
-    real_ping = gateway.registry.ping
-
-    async def flaky_ping() -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts < 3:
-            await dead_redis().ping()  # raises, like a pod blocked by the NetworkPolicy
-        await real_ping()
-
-    monkeypatch.setattr(gateway.registry, "ping", flaky_ping)
-    await gateway.start()
-    assert attempts == 3
-    await gateway.stop()
+# ---- shutdown (R9) ----
 
 
 async def test_stop_closes_every_socket_with_1012(
@@ -219,7 +162,13 @@ async def test_stop_closes_every_socket_with_1012(
         assert await frames_until_closed(device.ws) == ([], 1012)
         assert await frames_until_closed(unauthenticated) == ([], 1012)
     assert await redis.get(f"conn:{device.device_id}") is None
-    assert not server.gateway.channel.subscribed.is_set()
+    await server.stop()  # the RedisManager unsubscribes after the gateway stopped
+    name = f"gateway:{server.gateway.gateway_id}"
+
+    async def unsubscribed() -> bool:
+        return await redis.pubsub_numsub(name) == [(name, 0)]
+
+    await eventually(unsubscribed)
 
 
 async def test_server_shutdown_closes_sockets_with_1012(

@@ -106,14 +106,19 @@ async def test_metrics_show_outage_mode(start_server: StartServer) -> None:
     from tests.test_registry import dead_redis
 
     server = await start_server()
-    good = server.gateway.registry.redis
-    server.gateway.registry.redis = dead_redis()
-    for _ in range(3):  # 3 failed calls in a row open the breaker
-        await server.gateway.heartbeat_round()
+    gateway = server.gateway
+    good = gateway.redis.client
+    gateway.redis.client = dead_redis()
+    for _ in range(3):  # 3 failed calls in a row open the RedisManager: outage mode
+        await gateway.heartbeat_round()
     assert sample("gateway_redis_outage") == 1
-    server.gateway.registry.redis = good
-    await server.gateway.heartbeat_round()
-    assert sample("gateway_redis_outage") == 0
+    gateway.redis.client = good
+    await gateway.redis.probe_round()  # it closes; the gateway's round right after ends the mode
+
+    async def off() -> bool:
+        return sample("gateway_redis_outage") == 0
+
+    await eventually(off)
 
 
 def test_metric_labels_hold_no_ids() -> None:
