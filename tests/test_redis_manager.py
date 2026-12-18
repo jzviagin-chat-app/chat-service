@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -303,6 +304,30 @@ async def test_no_subscriber_goes_unread_after_the_connection_breaks(
         return set(delivered) <= set(received)
 
     await eventually(all_read)
+
+
+async def test_redis_py_never_resubscribes_on_its_own(start_manager: StartManager) -> None:
+    """The cause of the lost messages above: once subscribed, redis-py's own re-subscribe
+    (PubSub.on_connect, run when it reconnects a broken connection) is switched off."""
+    manager = await start_manager(channel=None)
+    created: list[PubSub] = []
+    make_pubsub = manager.client.pubsub
+
+    def recording_pubsub(**kwargs: Any) -> PubSub:
+        pubsub = make_pubsub(**kwargs)
+        created.append(pubsub)
+        return pubsub
+
+    manager.client.pubsub = recording_pubsub  # type: ignore[method-assign]
+    manager.subscribe(CHANNEL)
+
+    async def subscribed() -> bool:
+        return manager.is_subscribed
+
+    await eventually(subscribed)
+    pubsub = created[-1]
+    assert pubsub.connection is not None
+    assert weakref.WeakMethod(pubsub.on_connect) not in pubsub.connection._connect_callbacks
 
 
 async def test_it_stays_open_without_a_subscription(
