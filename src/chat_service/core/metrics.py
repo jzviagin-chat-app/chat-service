@@ -1,0 +1,93 @@
+"""Metrics: counters and gauges kept in memory, read by Prometheus from its own port (9100).
+
+Traces show what happened to one frame; metrics are totals over time (open sockets, closes by code,
+signed-out devices caught), for dashboards and later alerts. Prometheus (on the ops node) reads
+every pod's metrics every 60 s (pull model, like prom-client + an Express route in Node).
+
+They are served on a separate port, METRICS_PORT (9100), not by the app on 8000: the ingress routes
+`/` to port 8000, so anything there is public; 9100 isn't routed. prometheus_client's own small HTTP
+server does it, in a background thread of this process (MetricsServer below), so it never touches
+the event loop.
+
+Each pod counts on its own; Prometheus adds the pods up. Counters only go up and restart from 0
+with the pod: queries use rate()/increase(), which handle that.
+
+Labels only ever hold fixed values (a close code we chose, a reason, a source): never an id, a
+token or anything the app sent. That keeps them private and the number of series small.
+"""
+
+import asyncio
+import threading
+from wsgiref.simple_server import WSGIServer
+
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
+
+OPEN_SOCKETS = Gauge("gateway_open_sockets", "Authenticated sockets held by this pod")
+UNAUTHENTICATED_SOCKETS = Gauge(
+    "gateway_unauthenticated_sockets", "Sockets accepted but not authenticated yet"
+)
+CLOSES = Counter(
+    "gateway_closes_total",
+    "Sockets closed, by close code (the gateway's codes; 'client' when the app closed)",
+    ["code"],
+)
+REVOKED_HITS = Counter(
+    "gateway_revoked_hits_total",
+    "Signed-out devices found, by source (connect, renewal, frame, minute, push, scan; cache "
+    "when the local revoked list answered)",
+    ["source"],
+)
+REFUSED_FRAMES = Counter(
+    "gateway_refused_frames_total",
+    "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required)",
+    ["reason"],
+)
+REDIS_OUTAGE = Gauge("gateway_redis_outage", "1 while the gateway is in Redis outage mode")
+BREAKER_OPENINGS = Counter(
+    "gateway_breaker_openings_total",
+    "Redis outage mode starts, by trigger (connection, failures, probe_lost)",
+    ["trigger"],
+)
+REVOKED_CACHED = Gauge(
+    "gateway_revoked_cached", "Signed-out devices in this pod's local revoked list"
+)
+REVOKED_SCAN_SECONDS = Histogram(
+    "gateway_revoked_scan_seconds",
+    "Duration of the completed SCANs of revoked:device:* keys",
+    buckets=(0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30),
+)
+JWKS_FETCHES = Counter(
+    "gateway_jwks_fetches_total",
+    "Fetches of auth-service's JWKS, by outcome (ok, error)",
+    ["outcome"],
+)
+
+
+class MetricsServer:
+    """prometheus_client's HTTP server (any path answers with the metrics), in a daemon thread."""
+
+    def __init__(self, server: WSGIServer, thread: threading.Thread) -> None:
+        self._server = server
+        self._thread = thread
+
+    @classmethod
+    def start(cls, port: int) -> MetricsServer:
+        """Bind the port (0 = any free one, for tests) and serve from a background thread.
+        Binding is a quick non-blocking system call, so this is fine at startup."""
+        server, thread = start_http_server(port)
+        return cls(server, thread)
+
+    @property
+    def port(self) -> int:
+        return self._server.server_port
+
+    async def stop(self) -> None:
+        """The documented shutdown: shutdown(), server_close(), join(). shutdown() waits for the
+        serving loop to notice (up to 0.5 s), so it runs on a worker thread, not the event loop."""
+
+        def shut_down() -> None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._thread.join()
+
+        await asyncio.to_thread(shut_down)

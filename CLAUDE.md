@@ -9,22 +9,54 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
 @.context/chat-infra/docs/PLAN.md
 
 ## Current state of this repo
-- **Skeleton** with the stack and layout of `auth-service` (Python 3.14, uv, async FastAPI,
-  `src/chat_service/` with `api/` and `core/`; layers `api/` → `services/` → `db/` as they come; ruff + mypy
-  strict + pytest in CI, JSON logs). See README.md for the layout, settings and commands. Look at https://github.com/jzviagin-chat-app/auth-service for the conventions.
-- `/ws` is still a **placeholder** echo socket (`api/echo.py`) plus `GET /healthz`, used to prove the ingress,
-  load balancing and deploy pipeline. Deployed as `k8s/chat.yaml` in chat-infra (2 pods on workers, env
-  `POD_NAME`, `NODE_NAME`, `INSTANCE`, `INSTANCE_ID`, `REDIS_URL=redis://redis:6379/0`).
-- Next: the gateway (the next PR) replaces the echo socket. Then `gateway/` and `chat/` modules
-  that never import each other (PLAN.md §4.1).
-- The real service is **phase 9** in PLAN.md: messaging design in PLAN.md section 4, data model in section 5.1
-  and `docs/CASSANDRA.md` (chat-infra), contracts in ARCHITECTURE.md section 5.
-- Before every commit run: `uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest`.
+- Stack and layout of `auth-service` (Python 3.14, uv, async FastAPI, `src/chat_service/`; ruff + mypy
+  strict + pytest in CI, JSON logs, traces, Prometheus metrics on port 9100). See README.md for the layout,
+  settings and commands.
+  Look at https://github.com/jzviagin-chat-app/auth-service for the conventions.
+- **Gateway built** (`gateway/`): `/ws` with token check (JWKS), registry and holder channel in Redis db 2,
+  sign-outs, renewal/expiry, limits, outage mode, forwarding one frame at a time to the chat handler.
+  Requirements and the written schema (frames, close codes, envelope, Redis messages): `docs/GATEWAY.md`.
+  Keep it in step with the code.
+- `chat/` is a stub (`send` → `unavailable`). Next: messaging (PLAN.md §4, data model §5.1,
+  `docs/CASSANDRA.md` in chat-infra), contracts in ARCHITECTURE.md section 5.
+- `gateway/` and `chat/` never import each other; only `main.py` wires them.
+- Deployed as `k8s/chat.yaml` in chat-infra (2 pods on workers). Needs env `SHARED_REDIS_URL`
+  (`redis://redis:6379/2`); `JWKS_URL` defaults to the in-cluster auth Service. Metrics on port 9100
+  (`METRICS_PORT`), never on 8000: the ingress routes `/` to 8000, so everything there is public.
+- Before every commit run: `uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest`
+  (the gateway tests need Redis: `docker compose up -d` and `TEST_REDIS_URL`, see README).
 
 ## E2E
-**None yet.** CI runs lint, format, types and unit tests and builds the image; there are no e2e tests and no
-way to start the system for tests here yet. E2E tests come with the real service (phase 9 in PLAN.md). When this section gets filled in, it should say how to start the
-service and the things it needs (Redis, Cassandra, auth-service for tokens) and how to run the tests.
+No automated e2e suite yet; e2e = the running gateway over a real WebSocket with real tokens from a local
+auth-service (Mac). Both services must use ONE Redis (sign-out pushes go through it): use this repo's.
+```bash
+# Mac, terminal 1: Redis (this repo) + Postgres (auth-service), then auth-service on 8001
+cd "$(git rev-parse --show-toplevel)" && docker compose up -d              # Redis :6379
+cd ../auth-service && docker compose up -d postgres && uv run alembic upgrade head   # NOT its redis
+uv run uvicorn auth_service.main:app --port 8001 > /tmp/auth-e2e.log 2>&1 &
+# Mac, terminal 2: the gateway on 8002, metrics on 9102 (same uvicorn options as the container)
+cd "$(git rev-parse --show-toplevel)" && uv sync
+ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRICS_PORT=9102 \
+  JWKS_URL=http://localhost:8001/auth/.well-known/jwks.json \
+  uv run python -m chat_service.server --host 127.0.0.1 --port 8002
+```
+- **Tokens:** auth's `otp/request` → code from `grep '"fake sms' /tmp/auth-e2e.log` → `otp/verify`
+  (→ `register`), a new `+97250999XXXX` per run (`docker compose exec redis redis-cli -n 0 flushdb` resets
+  auth's limits).
+- **Client:** any WebSocket client (`uv run --with websockets python …`, or
+  `npx wscat -c ws://localhost:8002/ws`); first frame `{"type":"auth","token":"…","protocol":1}`.
+  Redis: `docker compose exec redis redis-cli -n 2`.
+- **Checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
+  revoked → 4004; `PUBLISH gateway:e2e-gw '{"type":"close_device","device_id":"…"}'` → 4004; renewal after
+  `token/refresh`; ping/pong, `send` → `unavailable`+ref; flood → `rate_limited` ×10, 4007; a message above
+  64 KiB + 1 KiB → 1009; second socket → 4006 (a second gateway on 8003 with another POD_NAME/METRICS_PORT
+  for cross-pod); Redis outage (`docker compose stop redis` / `start`) → `auth_required` for tokens >120 s
+  old, `resync` after recovery; `curl localhost:9102/metrics` (8002/metrics → 404).
+- **Expiry:** run auth with `ACCESS_TOKEN_TTL_SECONDS=30` and the gateway with `RENEWAL_GRACE_SECONDS=10`.
+- **Tracing:** auth's `docker compose --profile tracing up -d jaeger` +
+  `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317`, UI on :16686.
+- **Stop:** Ctrl-C / `pkill -f 'chat_service.server'`, `docker compose down` in both repos.
+- Note: in dev auth-service makes a new signing key on every restart, so old tokens stop working.
 
 ## Working with the owner
 - The owner is learning Python (coming from Node.js): explain the why, with Node equivalents and trade-offs.
@@ -38,6 +70,14 @@ service and the things it needs (Redis, Cassandra, auth-service for tokens) and 
 - Only rebuildable state in Redis. Never log message contents, tokens or phone numbers.
 - Retry the first Cassandra/Redis connection: new pods are blocked by the NetworkPolicy for a few seconds.
 - Deploys: merging to `main` builds the image and opens a "Deploy chat-service" PR in chat-infra.
+- **`async def` only for functions that really wait** (Redis, network, sleep, a lock, awaiting a task).
+  Everything that returns right away is a plain `def`: state reads, registering listeners, event callbacks,
+  handing work off with `spawn` / a task (e.g. the holder-channel handler and the Redis state handler).
+  Exception: an `async def` required by an interface stays async (FastAPI routes, where a plain `def` runs
+  in a thread pool; the chat handler type, which later handlers will await in).
+- **Infrastructure managers are generic** (e.g. `core/redis_manager.py`): no business logic, no keys or
+  devices; they own their own state (open/closed, connections, probes) and decide it alone. Others call
+  their generic API and make the business decisions (e.g. the gateway decides outage mode).
 
 ## Keeping the design current
 If a change affects another service, a contract (WebSocket messages, Redis keys/channels, token use), the chat

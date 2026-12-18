@@ -11,3 +11,5 @@ tests
 .context
 .claude
 CLAUDE.md
+compose.yaml
+docs

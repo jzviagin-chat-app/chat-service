@@ -20,6 +20,17 @@ jobs:
       packages: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+    # A throwaway Redis for the tests (same version as the cluster).
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
 
@@ -35,8 +46,10 @@ jobs:
         run: uv run ruff format --check .
       - name: Type check
         run: uv run mypy
-      - name: Tests
+      - name: Tests (the gateway's against the Redis service)
         run: uv run pytest -rs
+        env:
+          TEST_REDIS_URL: redis://localhost:6379/15
 
       - name: Compute image tag
         id: meta
