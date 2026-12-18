@@ -116,6 +116,51 @@ async def test_the_generic_calls(start_manager: StartManager, redis: Redis) -> N
     assert await manager.delete("a") == 1
 
 
+async def test_scan_hands_over_every_batch(start_manager: StartManager, redis: Redis) -> None:
+    manager = await start_manager(channel=None)
+    for n in range(25):
+        await redis.set(f"scan:test:{n}", "1")
+    await redis.set("other", "1")
+    batches: list[list[str]] = []
+    await manager.scan("scan:test:*", 5, batches.append)
+    found = {key for batch in batches for key in batch}
+    assert found == {f"scan:test:{n}" for n in range(25)}
+    assert len(batches) > 1  # one round trip per batch
+
+
+async def test_a_scan_failing_midway_keeps_its_batches_and_counts_once(
+    start_manager: StartManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = await start_manager(channel=None)
+    calls = 0
+
+    async def scan_fails_on_the_third_batch(cursor: int, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RedisConnectionError("gone")
+        return calls, [f"k{calls}"]  # a non-zero cursor: more to come
+
+    monkeypatch.setattr(manager.client, "scan", scan_fails_on_the_third_batch)
+    batches: list[list[str]] = []
+    with pytest.raises(RedisCallFailed):
+        await manager.scan("*", 1000, batches.append)
+    assert batches == [["k1"], ["k2"]]
+    assert manager._failures_in_a_row == 1
+
+
+async def test_scan_is_skipped_while_open(
+    start_manager: StartManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = await start_manager(channel=None)
+    await fail(manager, 3)
+    touched: list[bool] = []
+    monkeypatch.setattr(manager.client, "scan", lambda *a, **k: touched.append(True))
+    with pytest.raises(RedisUnavailable):
+        await manager.scan("*", 1000, lambda keys: None)
+    assert touched == []
+
+
 # ---- open / closed ----
 
 

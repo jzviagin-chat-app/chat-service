@@ -29,6 +29,7 @@ from chat_service.core.metrics import CLOSES, REFUSED_FRAMES, REVOKED_HITS, UNAU
 from chat_service.gateway import protocol
 from chat_service.gateway.protocol import Close, Error
 from chat_service.gateway.rate_limit import TokenBucket
+from chat_service.gateway.registry import Revoked
 from chat_service.gateway.tokens import Claims, TokenRejected
 
 if TYPE_CHECKING:  # only for type hints: hub.py imports this module at runtime
@@ -283,13 +284,21 @@ class DeviceSocket:
         previous = self._gw.adopt(self)
         if previous is not None:
             await previous.close(Close.REPLACED, protocol.error(Error.REPLACED), reason="replaced")
-        if await self._gw.registry.is_revoked(claims.device_id):
-            REVOKED_HITS.labels("connect").inc()
+        if await self._revoked(claims.device_id, "connect"):
             await self.sign_out()
             return False
         log.info("connected", extra={"device_id": claims.device_id})
         await self.send(protocol.auth_ok(claims.expires_at))
         self._start_expiry_timer()
+        return True
+
+    async def _revoked(self, device_id: str, source: str) -> bool:
+        """The revoked check (R4); a hit is counted by `source`, or as `cache` when the local
+        revoked list answered without asking Redis."""
+        found = await self._gw.registry.check_revoked(device_id)
+        if found is Revoked.NO:
+            return False
+        REVOKED_HITS.labels("cache" if found is Revoked.LOCAL else source).inc()
         return True
 
     async def sign_out(self) -> None:
@@ -317,8 +326,7 @@ class DeviceSocket:
         if kind == protocol.AUTH:
             await self._renew(frame)
             return
-        if await self._gw.registry.is_revoked(self.claims.device_id):
-            REVOKED_HITS.labels("frame").inc()
+        if await self._revoked(self.claims.device_id, "frame"):
             await self.sign_out()
             return
         if kind == protocol.PING:
@@ -381,8 +389,7 @@ class DeviceSocket:
                 Close.INVALID_TOKEN, protocol.error(Error.INVALID_TOKEN), reason="other_device"
             )
             return
-        if await self._gw.registry.is_revoked(claims.device_id):
-            REVOKED_HITS.labels("renewal").inc()
+        if await self._revoked(claims.device_id, "renewal"):
             await self.sign_out()
             return
         if self._gw.outage and self._too_old_for_outage(claims):

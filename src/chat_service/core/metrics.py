@@ -20,7 +20,7 @@ import asyncio
 import threading
 from wsgiref.simple_server import WSGIServer
 
-from prometheus_client import Counter, Gauge, start_http_server
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 OPEN_SOCKETS = Gauge("gateway_open_sockets", "Authenticated sockets held by this pod")
 UNAUTHENTICATED_SOCKETS = Gauge(
@@ -33,7 +33,8 @@ CLOSES = Counter(
 )
 REVOKED_HITS = Counter(
     "gateway_revoked_hits_total",
-    "Signed-out devices found, by source (connect, renewal, frame, minute, push)",
+    "Signed-out devices found, by source (connect, renewal, frame, minute, push; cache when "
+    "the local revoked list answered)",
     ["source"],
 )
 REFUSED_FRAMES = Counter(
@@ -47,9 +48,13 @@ BREAKER_OPENINGS = Counter(
     "Redis outage mode starts, by trigger (connection, failures, probe_lost)",
     ["trigger"],
 )
-REVOKED_MARKER_MISSING = Gauge(
-    "gateway_revoked_marker_missing",
-    "1 while the last read of auth-service's revoked:synced marker found it missing",
+REVOKED_CACHED = Gauge(
+    "gateway_revoked_cached", "Signed-out devices in this pod's local revoked list"
+)
+REVOKED_SCAN_SECONDS = Histogram(
+    "gateway_revoked_scan_seconds",
+    "Duration of the completed SCANs of revoked:device:* keys",
+    buckets=(0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30),
 )
 JWKS_FETCHES = Counter(
     "gateway_jwks_fetches_total",

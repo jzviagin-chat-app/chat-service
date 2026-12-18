@@ -69,7 +69,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.metrics_port = metrics_server.port  # the real one when METRICS_PORT=0
     try:
         await redis.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
-        gateway.start()
+        await gateway.start()  # the first revoked scan, before any socket is accepted
         log.info("started", extra={"environment": settings.environment})
         yield
         await gateway.stop()

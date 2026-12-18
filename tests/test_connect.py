@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from typing import Any
 
 import pytest
 from redis.asyncio import Redis
@@ -193,14 +194,14 @@ async def test_conn_is_written_before_the_revoked_check(
     """ARCHITECTURE §5.1: write conn: first, read revoked second."""
     seen: list[str | None] = []
     registry = server.gateway.registry
-    original = registry.is_revoked
+    original = registry.check_revoked
     device_id = str(uuid.uuid7())
 
-    async def spy(did: str) -> bool:
+    async def spy(did: str) -> Any:
         seen.append(await redis.get(f"conn:{did}"))
         return await original(did)
 
-    monkeypatch.setattr(registry, "is_revoked", spy)
+    monkeypatch.setattr(registry, "check_revoked", spy)
     async with connect(server.url) as ws:
         await send(ws, auth_frame(fake_auth.token(device_id=device_id)))
         assert (await recv(ws))["type"] == "auth_ok"

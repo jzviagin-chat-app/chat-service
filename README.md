@@ -32,7 +32,8 @@ src/chat_service/
     hub.py           all sockets of the pod, heartbeat + revoked sweeps, holder channel, outage mode
     connection.py    one socket: auth, frame loop, renewal/expiry, forwarding
     tokens.py        JWT check, JWKS cache
-    registry.py      Redis: conn:<device>, revoked:device:<device>, revoked:synced
+    registry.py      Redis: conn:<device>, revoked:device:<device> (checks, sweep, scan)
+    revoked_list.py  the pod's local list of signed-out devices
     rate_limit.py    token bucket
     protocol.py      frame types, error and close codes
   chat/            the chat module; for now stub.py
@@ -45,10 +46,7 @@ in docs/GATEWAY.md §3, so the gateway can become its own service later.
 
 It needs Redis (from `compose.yaml`, Docker Desktop running) and auth-service running locally on port
 8000 (for its JWKS and to get a token; see auth-service's README), using the same Redis db as
-`SHARED_REDIS_URL`: auth-service keeps the `revoked:synced` marker there. Without it the gateway
-reports it missing (`gateway_revoked_marker_missing`), and outage mode, once on, never ends
-(docs/GATEWAY.md R8). Without auth-service, set it by hand:
-`docker compose exec redis redis-cli -n 2 set revoked:synced 1`.
+`SHARED_REDIS_URL`: auth-service writes the `revoked:device:<id>` keys (sign-outs) there.
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 docker compose up -d                       # Redis 7.4 on localhost:6379 (stop: docker compose down)

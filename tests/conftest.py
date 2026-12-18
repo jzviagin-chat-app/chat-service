@@ -49,7 +49,6 @@ _TEST_REDIS = TEST_REDIS_URL or "redis://localhost:6379/15"
 # import), which is why this file imports it only inside fixtures.
 os.environ.setdefault("SHARED_REDIS_URL", _TEST_REDIS)
 
-SYNCED_MARKER = "revoked:synced"
 JWKS_URL = "http://auth.test/auth/.well-known/jwks.json"
 ISSUER = "auth-service"
 
@@ -173,11 +172,9 @@ def fake_auth(monkeypatch: pytest.MonkeyPatch) -> FakeAuth:
 
 @pytest.fixture
 async def redis() -> AsyncIterator[Redis]:
-    """A client on the test db, wiped before the test. The revoked:synced marker is set, as
-    auth-service keeps it in production (missing = gateway outage mode)."""
+    """A client on the test db, wiped before the test."""
     r = Redis.from_url(_TEST_REDIS, decode_responses=True)
     await r.flushdb()
-    await r.set(SYNCED_MARKER, "1")
     yield r
     await r.aclose()
 
@@ -375,8 +372,7 @@ async def enter_outage(gateway: Gateway) -> None:
 
 async def recover(gateway: Gateway) -> None:
     """Redis is back: the manager's probe round closes it, then a heartbeat round (which the
-    gateway also starts on its own) ends outage mode if the marker is there and every conn: key
-    was written."""
+    gateway also starts on its own) ends outage mode if every conn: key was written."""
     await gateway.redis.probe_round()
     assert not gateway.redis.is_open
     await gateway.heartbeat_round()

@@ -78,7 +78,7 @@ frame that had one.
 7. Failures: bad or unknown token → `error invalid_token`, close 4002; expired → `error token_expired`,
    close 4003; JWKS unreachable and the `kid` not in the cache → `error unavailable`, close 1013.
 8. Then, in this order (ARCHITECTURE §5.1): write `conn:<did>` = gateway id with `EX CONN_TTL_SECONDS`
-   (90); check `revoked:device:<did>`. If it exists: `signed_out`, close 4004, and `conn:<did>` is
+   (90); the revoked check (R4). If revoked: `signed_out`, close 4004, and `conn:<did>` is
    removed with a compare-and-delete.
 9. Otherwise `auth_ok` with the token's `exp`.
 10. If this pod already holds a socket for the same device, the old one gets `error replaced` and close
@@ -126,13 +126,28 @@ frame that had one.
    with its old token would loop between `auth_ok` and `auth_required`. Valid fresh tokens are
    accepted as in R3.1.
 
-### R4. Revoked checks (`revoked:device:<did>` exists = signed out)
+### R4. Revoked checks (`revoked:device:<did>` exists = signed out; decided 2026-12-18)
+A check asks the pod's **local revoked list** first (a hit needs no Redis call, and works while Redis
+is unavailable or after it lost its data), then Redis: `GET revoked:device:<did>`. Same retry and
+accept rules as R8.2: a device's check retries once; both attempts failing, or Redis unavailable →
+accepted, unless the local list knows the device.
 1. On connect and on every new token (R1.8, R3.1).
 2. On every frame from an authenticated device, after the rate limit (a flood never reaches Redis).
    An `auth` frame is checked by the renewal itself, after its token (R3.1).
-3. Every `REVOKED_CHECK_INTERVAL_SECONDS` (60) for all the pod's sockets with ONE `MGET`.
-   Every revoked read also reads the `revoked:synced` marker in the same `MGET` (R8).
+3. Every `REVOKED_CHECK_INTERVAL_SECONDS` (60) for all the pod's sockets: the local list, then ONE
+   `MGET` for the others (no retry).
 4. A hit: `signed_out`, close 4004.
+5. **The local revoked list** (in memory, per pod): device id → expiry, `REVOKED_TTL` (1020 s, the
+   lifetime of auth's keys) after the pod FIRST saw it; later sightings don't extend it (first seen ≥
+   the revocation, so the entry never expires before auth's key). Filled from:
+   - every check above that found the key in Redis;
+   - every `close_device` push, also for a device this pod doesn't hold;
+   - a full `SCAN MATCH revoked:device:* COUNT 1000`: once at startup, after Redis is reachable and
+     before any socket is accepted (retried like the first Redis contact, R9.1), then every
+     `REVOKED_SCAN_INTERVAL_SECONDS` (300; must be below 1020, checked at startup). Each round first
+     drops the expired entries. The scan is skipped while the RedisManager is open; it awaits Redis
+     batch by batch (the event loop runs in between); one that fails midway keeps what it found and
+     counts as one failure.
 
 ### R5. Keepalive
 1. The app's `{"type":"ping"}` is answered with `{"type":"pong"}` (also while `auth_required`).
@@ -177,16 +192,8 @@ the manager opens** (and only then).
    - `probe_lost`: the probe it published on `gateway:<id>` never arrived (item 5): the connection is
      dead, sign-out pushes may have been missed.
 
-   **The marker `revoked:synced`** is read in the same call as each revoked check: `MGET
-   revoked:device:<did> revoked:synced` on connect, renewal and frames, added to the per-minute `MGET`
-   and to the heartbeat's batch; no extra round trip. **Missing on its own, it doesn't start outage
-   mode** (owner, 2026-12-18): it is only reported (gauge `gateway_revoked_marker_missing`, and one log
-   line when it goes missing and one when it is back, not one per read). Frames and renewals are handled
-   normally (no 120 s rule) and a present `revoked:device:<did>` still signs the device out. Why: while
-   auth-service is down no device can be signed out (sign-outs go through it), and the revoked keys
-   live 17 min, longer than the tokens they refuse, so the list stays complete; the real data-loss case,
-   a Redis restart, drops every connection, which opens the manager anyway. It still matters for ending
-   outage mode (item 4).
+   The marker `revoked:synced` is not used any more (owner, 2026-12-18; auth-service stops writing
+   it): after a Redis data loss the local revoked list (R4.5) still knows every device the pod saw.
 2. **Timeouts and retry:** each Redis call has a `REDIS_TIMEOUT_SECONDS` (0.5) timeout (redis-py's own
    retries are off). Checks made for a device (the revoked check on connect, renewal and each frame)
    retry once; if both attempts fail the check accepts (§5.1); both attempts count toward the 3.
@@ -194,8 +201,8 @@ the manager opens** (and only then).
    device (`conn:` on connect, the compare-and-delete on close) are tried once: the heartbeat rewrites
    `conn:`, and a stale one expires within 90 s.
 3. **While the manager is open,** calls are skipped (they fail at once, no timeout wait). **In outage
-   mode** new sockets are accepted (their `conn:` is written by the heartbeat); revoked checks accept
-   while Redis is unavailable. A frame to forward whose token `iat` is older than
+   mode** new sockets are accepted (their `conn:` is written by the heartbeat); revoked checks answer
+   from the local revoked list only, and accept a device it doesn't know. A frame to forward whose token `iat` is older than
    `OUTAGE_TOKEN_MAX_AGE` (120 s) is not forwarded: `auth_required` and the R3.2 grace timer (an honest
    app renews through auth-service, which needs only Postgres; a revoked device can't); a renewal with
    such a token gets `auth_required` too (R3.4). The gateway's heartbeat runs every
@@ -204,10 +211,8 @@ the manager opens** (and only then).
 4. **The manager closes only by itself,** in a probe round, when all of these hold: subscribed (Redis
    confirmed the `SUBSCRIBE`), the round's own probe received (waiting up to `REDIS_TIMEOUT_SECONDS`) and
    its `PUBLISH` succeeded. A round that opened it (a lost probe) doesn't close it: a later one does.
-   **Outage mode ends** when the manager is closed and a heartbeat round sees the marker and rewrote every
-   socket's `conn:` (when the manager closes, the gateway runs that round at once). So after a Redis
-   restart that lost its data, outage mode (fresh tokens only) lasts until auth-service writes the marker
-   again (within a minute while auth is up). Then
+   **Outage mode ends** when the manager is closed and a heartbeat round rewrote every socket's `conn:`
+   (when the manager closes, the gateway runs that round at once). Then
    `{"type":"resync"}` goes to every connected device, once per outage, and the heartbeat stays at 3 s for
    `RECOVERY_FAST_HEARTBEAT_SECONDS` (30) more, then goes back to 10 s; if outage mode starts again
    meanwhile, that window is cancelled. Why: a socket that connected while Redis was unavailable, after
@@ -238,7 +243,8 @@ the manager opens** (and only then).
 
 ### R9. Startup and shutdown
 1. Startup retries the first Redis connection (`PING`) for up to `REDIS_STARTUP_TIMEOUT_SECONDS` (60),
-   then fails (the pod exits and Kubernetes restarts it).
+   then fails (the pod exits and Kubernetes restarts it). Then the first revoked scan (R4.5), retried
+   the same way for up to another `REDIS_STARTUP_TIMEOUT_SECONDS`; sockets are accepted only after it.
 2. Shutdown: every socket closed with 1012, their `conn:` keys compare-and-deleted, then the
    RedisManager unsubscribes and closes its client. (uvicorn also closes open WebSockets with 1012 when it stops.)
 
@@ -247,12 +253,13 @@ the manager opens** (and only then).
    convention), in the same process. Not on 8000: the ingress routes `/` to port 8000, so anything there
    is public; 9100 isn't routed. Metrics: `gateway_open_sockets`, `gateway_unauthenticated_sockets` (gauges),
    `gateway_closes_total{code}` (codes we close with; `client` when the app closed),
-   `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`),
+   `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`; `cache` when
+   the local revoked list answered), `gateway_revoked_cached` (gauge: entries in the local list),
+   `gateway_revoked_scan_seconds` (histogram: duration of completed revoked scans),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
    `auth_required`), `gateway_redis_outage` (0/1: outage mode, R8),
    `gateway_breaker_openings_total{trigger}` (outage mode starts, by the RedisManager's reason:
    `connection`, `failures`, `probe_lost`; only the first of an outage counts),
-   `gateway_revoked_marker_missing` (0/1: the last read of `revoked:synced` found it missing),
    `gateway_jwks_fetches_total{outcome}` (`ok`,
    `error`). Labels hold fixed values only.
 2. Tracing (only with `OTEL_EXPORTER_OTLP_ENDPOINT`): one span per parsed frame, named after its type
@@ -285,8 +292,9 @@ every other type gets `[]`. `healthy()` is always true.
 | Key / channel | Value | Written by |
 |---|---|---|
 | `conn:<device_id>` | the holder's gateway id, `EX 90`, refreshed every 10 s | the gateway |
-| `revoked:device:<device_id>` | `"1"`; exists = signed out | auth-service (read only here) |
-| `revoked:synced` | `"1"`, rewritten every minute; missing: reported (gauge, log); it keeps outage mode on after Redis was unavailable (R8) | auth-service (read only here) |
+| `revoked:device:<device_id>` | `"1"`, 17 min; exists = signed out (GET, MGET, SCAN; kept in the local revoked list, R4) | auth-service (read only here) |
+
+`revoked:synced` is no longer read by the gateway (2026-12-18).
 | channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
 
 Channel messages:

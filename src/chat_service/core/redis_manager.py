@@ -239,6 +239,29 @@ class RedisManager:
 
         return await self._call("batch", run)
 
+    async def scan(self, match: str, count: int, on_batch: Callable[[list[str]], None]) -> None:
+        """SCAN the keyspace for keys matching `match`, `count` per batch (a hint to Redis), and
+        hand each batch to `on_batch` (plain def) as it arrives: one round trip per batch, so
+        the event loop runs other work in between. Keys may come twice (SCAN's rule).
+        The whole scan is ONE call for the state: skipped while open (RedisUnavailable); a
+        failing batch stops it and counts one failure (RedisCallFailed), the batches already
+        handed over stay handed over."""
+        if self._open:
+            raise RedisUnavailable("scan")
+        cursor: int = 0
+        try:
+            while True:
+                cursor, keys = await self.client.scan(cursor, match=match, count=count)
+                on_batch([str(key) for key in keys])  # str already (decode_responses)
+                if cursor == 0:
+                    break
+                if self._open:  # opened meanwhile (other calls failed): stop like any skip
+                    raise RedisUnavailable("scan")
+        except _CALL_ERRORS as e:
+            self._record_failure("scan")
+            raise RedisCallFailed("scan") from e
+        self._failures_in_a_row = 0
+
     async def _call[T](self, name: str, call: Callable[[], Awaitable[T]]) -> T:
         """One call through the state: skipped while open; a failure counts toward opening; a
         success resets the count."""

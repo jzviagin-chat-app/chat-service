@@ -19,8 +19,12 @@ from pydantic import (
     PositiveInt,
     StringConstraints,
     ValidationError,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# auth-service's lifetime for revoked:device:<id> keys (ARCHITECTURE.md §5.1): 17 min.
+REVOKED_TTL_SECONDS = 1020
 
 # A Redis URL: redis:// or rediss:// (TLS) and something after it. An empty value is refused here,
 # with a message naming the variable, instead of failing later inside redis-py.
@@ -72,6 +76,9 @@ class Settings(BaseSettings):
     # their conn: key within seconds (their own write was skipped while Redis was unavailable).
     recovery_fast_heartbeat_seconds: PositiveFloat = 30.0
     revoked_check_interval_seconds: PositiveFloat = 60.0  # the one-MGET check of all sockets
+    # The SCAN of every revoked:device:* key into the local revoked list (R4.5). Must be shorter
+    # than the keys' 17 min lifetime, or a revocation could expire before any scan saw it.
+    revoked_scan_interval_seconds: PositiveFloat = 300.0
     renewal_grace_seconds: PositiveFloat = 30.0  # after auth_required, until close 4003
     rate_limit_per_second: PositiveFloat = 20.0
     rate_limit_burst: PositiveInt = 40
@@ -85,6 +92,15 @@ class Settings(BaseSettings):
     # During a Redis outage revoked devices can't be seen: frames are forwarded only for tokens
     # issued less than this long ago (an honest app renews; a revoked device can't get a token).
     outage_token_max_age: PositiveFloat = 120.0
+
+    @model_validator(mode="after")
+    def _scan_before_revoked_keys_expire(self) -> Settings:
+        if self.revoked_scan_interval_seconds >= REVOKED_TTL_SECONDS:
+            raise ValueError(
+                f"REVOKED_SCAN_INTERVAL_SECONDS must be below {REVOKED_TTL_SECONDS} (the lifetime "
+                "of auth-service's revoked:device keys)"
+            )
+        return self
 
 
 class MissingSettings(RuntimeError):

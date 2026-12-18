@@ -132,11 +132,7 @@ async def test_the_revoked_sweep_uses_one_mget(
     await server.gateway.revoked_round()
     assert len(calls) == 1
     assert sorted(calls[0]) == sorted(
-        [
-            f"revoked:device:{revoked.device_id}",
-            f"revoked:device:{fine.device_id}",
-            "revoked:synced",  # the marker, in the same MGET (R8)
-        ]
+        [f"revoked:device:{revoked.device_id}", f"revoked:device:{fine.device_id}"]
     )
     assert await frames_until_closed(revoked.ws) == ([{"type": "signed_out"}], 4004)
     await assert_open(fine.ws)

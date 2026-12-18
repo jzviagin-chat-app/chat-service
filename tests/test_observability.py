@@ -103,16 +103,12 @@ async def test_metrics_count_sockets_closes_hits_refusals_and_fetches(
 
 
 async def test_metrics_show_outage_mode(start_server: StartServer) -> None:
-    from tests.conftest import dead_redis
+    from tests.conftest import enter_outage
 
     server = await start_server()
     gateway = server.gateway
-    good = gateway.redis.client
-    gateway.redis.client = dead_redis()
-    for _ in range(3):  # 3 failed calls in a row open the RedisManager: outage mode
-        await gateway.heartbeat_round()
+    await enter_outage(gateway)  # failed calls open the RedisManager: outage mode
     assert sample("gateway_redis_outage") == 1
-    gateway.redis.client = good
     await gateway.redis.probe_round()  # it closes; the gateway's round right after ends the mode
 
     async def off() -> bool:
@@ -174,7 +170,7 @@ async def test_a_frame_is_one_span_continuing_the_apps_trace(
     assert span.parent is not None and format_span_id(span.parent.span_id) == PARENT_SPAN_ID
     # The Redis call made for this frame (the revoked check) is a child span.
     children = [s for s in spans.get_finished_spans() if s.parent == span.context]
-    assert any(c.name == "MGET" for c in children), [c.name for c in children]
+    assert any(c.name == "GET" for c in children), [c.name for c in children]
     # The envelope carries the frame span as its traceparent.
     expected = f"00-{TRACE_ID}-{format_span_id(span.context.span_id)}-01"
     assert envelopes[0]["traceparent"] == expected

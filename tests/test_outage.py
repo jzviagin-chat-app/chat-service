@@ -1,9 +1,8 @@
 """Gateway outage mode (docs/GATEWAY.md R8): on when the RedisManager opens; off when the manager
-is closed and a heartbeat round sees revoked:synced and rewrote every key. A missing marker on its
-own is only reported. The RedisManager's own rules are in test_redis_manager.py."""
+is closed and a heartbeat round rewrote every conn: key. The RedisManager's own rules are in
+test_redis_manager.py; the local revoked list in test_revoked.py."""
 
 import asyncio
-import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -14,7 +13,6 @@ from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from tests.conftest import (
-    SYNCED_MARKER,
     Connect,
     FakeAuth,
     Server,
@@ -38,32 +36,28 @@ def openings(trigger: str) -> float:
     return REGISTRY.get_sample_value("gateway_breaker_openings_total", {"trigger": trigger}) or 0.0
 
 
-def marker_missing_gauge() -> float | None:
-    return REGISTRY.get_sample_value("gateway_revoked_marker_missing")
-
-
-class FlakyMget:
-    """Wraps the Redis client's mget: the first `failures` calls raise, the rest go to Redis."""
+class Flaky:
+    """Wraps one Redis client method: the first `failures` calls raise, the rest go to Redis."""
 
     def __init__(self, real: Callable[..., Awaitable[Any]], failures: int) -> None:
         self._real = real
         self.failures_left = failures
         self.calls = 0
 
-    async def __call__(self, keys: list[str]) -> list[Any]:
+    async def __call__(self, *args: Any) -> Any:
         self.calls += 1
         if self.failures_left > 0:
             self.failures_left -= 1
             raise RedisConnectionError("blip")
-        result: list[Any] = await self._real(keys)
-        return result
+        return await self._real(*args)
 
 
-def flaky_mget(server: Server, monkeypatch: pytest.MonkeyPatch, failures: int) -> FlakyMget:
+def flaky(server: Server, monkeypatch: pytest.MonkeyPatch, method: str, failures: int) -> Flaky:
+    """`method`: get (a device's revoked check) or mget (the minute sweep)."""
     client = server.gateway.redis.client
-    flaky = FlakyMget(client.mget, failures)
-    monkeypatch.setattr(client, "mget", flaky)
-    return flaky
+    wrapper = Flaky(getattr(client, method), failures)
+    monkeypatch.setattr(client, method, wrapper)
+    return wrapper
 
 
 async def no_outage(server: Server) -> None:
@@ -76,8 +70,9 @@ async def no_outage(server: Server) -> None:
 # ---- the RedisManager opening ----
 
 
-async def test_three_failed_calls_turn_it_on(server: Server) -> None:
+async def test_three_failed_calls_turn_it_on(server: Server, connect_device: Connect) -> None:
     gateway = server.gateway
+    await connect_device(server)  # so the sweep has a key to ask Redis for
     good = gateway.redis.client
     gateway.redis.client = dead_redis()
     before = openings("failures")
@@ -117,10 +112,10 @@ async def test_a_device_check_retries_once_after_a_blip(
 ) -> None:
     device = await connect_device(server)
     await redis.set(f"revoked:device:{device.device_id}", "1")
-    flaky = flaky_mget(server, monkeypatch, failures=1)
+    flaky_get = flaky(server, monkeypatch, "get", failures=1)
     await send(device.ws, {"type": "ping"})
     assert await frames_until_closed(device.ws) == ([{"type": "signed_out"}], 4004)  # still checked
-    assert flaky.calls == 2
+    assert flaky_get.calls == 2
     assert server.gateway.redis._failures_in_a_row == 0  # the success reset the count
 
 
@@ -129,9 +124,9 @@ async def test_two_failed_attempts_accept_and_count_twice(
 ) -> None:
     device = await connect_device(server)
     await redis.set(f"revoked:device:{device.device_id}", "1")
-    flaky = flaky_mget(server, monkeypatch, failures=2)
+    flaky_get = flaky(server, monkeypatch, "get", failures=2)
     await assert_open(device.ws)  # accepted (ARCHITECTURE §5.1)
-    assert flaky.calls == 2
+    assert flaky_get.calls == 2
     assert server.gateway.redis._failures_in_a_row == 2
     assert not server.gateway.outage
 
@@ -140,79 +135,10 @@ async def test_background_loops_dont_retry(
     server: Server, connect_device: Connect, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await connect_device(server)
-    flaky = flaky_mget(server, monkeypatch, failures=5)
+    flaky_mget = flaky(server, monkeypatch, "mget", failures=5)
     await server.gateway.revoked_round()
-    assert flaky.calls == 1
+    assert flaky_mget.calls == 1
     assert server.gateway.redis._failures_in_a_row == 1
-
-
-# ---- the marker alone: only reported ----
-
-
-async def test_a_missing_marker_alone_is_only_reported(
-    start_server: StartServer,
-    connect_device: Connect,
-    fake_auth: FakeAuth,
-    redis: Redis,
-) -> None:
-    server = await start_server(OUTAGE_TOKEN_MAX_AGE="60")
-    gateway = server.gateway
-    device_id = str(uuid.uuid7())
-    old = await connect_device(  # a token too old for the outage rule
-        server, device_id=device_id, token=fake_auth.token(device_id=device_id, issued_ago=300)
-    )
-    revoked = await connect_device(server)
-    await redis.delete(SYNCED_MARKER)
-    before = openings("marker")
-    lines: list[str] = []
-
-    class Catch(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            lines.append(record.getMessage())
-
-    hub_logger = logging.getLogger("chat_service.gateway.hub")  # the app owns the root handlers
-    catch = Catch()
-    hub_logger.addHandler(catch)
-    try:
-        await send(old.ws, {"type": "send", "ref": 1})  # its revoked check reads the marker
-        # Forwarded as usual (no outage rule): the stub's answer.
-        assert await recv(old.ws) == {"type": "error", "error": "unavailable", "ref": 1}
-        await assert_open(old.ws)  # a second read: no second log line
-        assert not gateway.outage
-        assert marker_missing_gauge() == 1
-        # A present revoked key still signs the device out.
-        await redis.set(f"revoked:device:{revoked.device_id}", "1")
-        await send(revoked.ws, {"type": "ping"})
-        assert await frames_until_closed(revoked.ws) == ([{"type": "signed_out"}], 4004)
-        await redis.set(SYNCED_MARKER, "1")
-        await assert_open(old.ws)
-        assert marker_missing_gauge() == 0
-    finally:
-        hub_logger.removeHandler(catch)
-    assert lines.count("revoked marker missing") == 1
-    assert lines.count("revoked marker back") == 1
-    assert openings("marker") == before == 0  # never a trigger
-    await assert_open(old.ws)  # no resync either: there was no outage
-
-
-async def test_every_marker_read_sets_the_gauge(
-    server: Server, connect_device: Connect, fake_auth: FakeAuth, redis: Redis
-) -> None:
-    from websockets.asyncio.client import connect
-
-    gateway = server.gateway
-    await redis.delete(SYNCED_MARKER)
-    await gateway.revoked_round()  # the minute sweep (no sockets: one MGET of the marker)
-    assert marker_missing_gauge() == 1
-    await redis.set(SYNCED_MARKER, "1")
-    await gateway.heartbeat_round()  # the heartbeat batch
-    assert marker_missing_gauge() == 0
-    await redis.delete(SYNCED_MARKER)
-    async with connect(server.url) as ws:  # the connect check
-        await send(ws, auth_frame(fake_auth.token()))
-        assert (await recv(ws))["type"] == "auth_ok"
-    assert marker_missing_gauge() == 1
-    assert not gateway.outage
 
 
 # ---- while on ----
@@ -223,7 +149,7 @@ async def test_calls_are_skipped_while_redis_is_unavailable(
 ) -> None:
     server = await start_server(OUTAGE_HEARTBEAT_INTERVAL_SECONDS="60")  # no probe meanwhile
     device = await connect_device(server)
-    flaky = flaky_mget(server, monkeypatch, failures=3)
+    flaky_mget = flaky(server, monkeypatch, "mget", failures=3)
     for _ in range(3):
         await server.gateway.revoked_round()
     assert server.gateway.redis.is_open and server.gateway.outage
@@ -233,7 +159,7 @@ async def test_calls_are_skipped_while_redis_is_unavailable(
     newcomer = await connect_device(server)  # new sockets are accepted, without a conn: write
     await assert_open(newcomer.ws)
     await server.gateway.revoked_round()
-    assert flaky.calls == 3
+    assert flaky_mget.calls == 3
     assert sets == []
 
 
@@ -290,7 +216,7 @@ async def test_a_renewal_lets_frames_through_again_while_on(
 
 
 async def test_heartbeat_every_3_s_while_on_10_s_otherwise(
-    start_server: StartServer, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    start_server: StartServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Scaled down: 0.6 s normally, 0.05 s while on, a recovery window of 0.01 s.
     server = await start_server(
@@ -310,14 +236,15 @@ async def test_heartbeat_every_3_s_while_on_10_s_otherwise(
     monkeypatch.setattr(gateway, "heartbeat_round", counting_round)
     await asyncio.sleep(0.4)
     assert rounds == 0  # the 0.6 s interval hasn't passed yet
-    # A Redis restart that lost its data: the manager opens (and soon closes again by itself),
-    # the marker stays missing, so outage mode stays on.
-    await redis.delete(SYNCED_MARKER)
+    good = gateway.redis.client
+    dead = dead_redis()
+    gateway.redis.client = dead  # Redis down: the manager opens and its probes keep failing
     await enter_outage(gateway)
     await asyncio.sleep(0.4)
     assert gateway.outage
     assert rounds >= 4  # every 0.05 s, starting right after it turned on
-    await redis.set(SYNCED_MARKER, "1")
+    gateway.redis.client = good  # back: the manager's own probe closes it, a round ends it
+    await dead.aclose()
     await no_outage(server)
     before = rounds
     await asyncio.sleep(0.3)
@@ -344,24 +271,7 @@ async def test_redis_down_then_back(server: Server, connect_device: Connect, red
     await no_outage(server)
     assert await redis.get(f"conn:{device.device_id}") == gateway.gateway_id  # rewritten
     assert await recv(device.ws) == {"type": "resync"}
-
-
-async def test_after_a_redis_restart_that_lost_data_it_stays_on_until_the_marker_is_back(
-    server: Server, connect_device: Connect, redis: Redis
-) -> None:
-    gateway = server.gateway
-    device = await connect_device(server)
-    await enter_outage(gateway)
-    await redis.delete(SYNCED_MARKER)  # Redis came back empty
-    await recover(gateway)  # the manager is closed, but the marker is missing
-    assert gateway.outage
-    await gateway.heartbeat_round()
-    assert gateway.outage
-    await redis.set(SYNCED_MARKER, "1")  # auth-service's per-minute rewrite
-    await gateway.heartbeat_round()
-    assert not gateway.outage
-    assert await recv(device.ws) == {"type": "resync"}
-    await assert_open(device.ws)  # one resync only
+    assert await redis.exists("revoked:synced") == 0  # no marker involved
 
 
 async def test_it_stays_on_when_a_conn_write_fails(

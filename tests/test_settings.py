@@ -18,7 +18,7 @@ def test_defaults(settings_env: pytest.MonkeyPatch) -> None:
     # The production values of docs/GATEWAY.md.
     assert (s.auth_timeout_seconds, s.max_unauthenticated) == (5, 1000)
     assert (s.conn_ttl_seconds, s.heartbeat_interval_seconds) == (90, 10)
-    assert s.revoked_check_interval_seconds == 60
+    assert (s.revoked_check_interval_seconds, s.revoked_scan_interval_seconds) == (60, 300)
     assert (s.token_leeway_seconds, s.renewal_grace_seconds) == (30, 30)
     assert (s.jwks_cache_seconds, s.jwks_refetch_min_seconds) == (300, 30)
     assert (s.rate_limit_per_second, s.rate_limit_burst, s.rate_limit_max_refusals) == (20, 40, 10)
@@ -55,3 +55,14 @@ def test_shared_redis_url_is_required(settings_env: pytest.MonkeyPatch, bad: str
         get_settings()
     if bad:
         assert bad not in str(e.value)  # never the value: a URL may carry a password
+
+
+def test_the_revoked_scan_runs_more_often_than_the_keys_expire(
+    settings_env: pytest.MonkeyPatch,
+) -> None:
+    settings_env.setenv("REVOKED_SCAN_INTERVAL_SECONDS", "1020")  # the keys' 17 min lifetime
+    with pytest.raises(MissingSettings, match="REVOKED_SCAN_INTERVAL_SECONDS"):
+        get_settings()
+    settings_env.setenv("REVOKED_SCAN_INTERVAL_SECONDS", "1019")
+    get_settings.cache_clear()
+    assert get_settings().revoked_scan_interval_seconds == 1019
