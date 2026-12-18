@@ -9,19 +9,21 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
 @.context/chat-infra/docs/PLAN.md
 
 ## Current state of this repo
-- `app.py` is a **placeholder**: a WebSocket echo server (`/ws`) plus `/healthz`, used to prove the
-  ingress, load balancing and deploy pipeline. Deployed as `k8s/chat.yaml` in chat-infra (2 pods on workers,
-  env `POD_NAME`, `NODE_NAME`, `INSTANCE`, `INSTANCE_ID`, `REDIS_URL=redis://redis:6379/0`).
+- **Skeleton** with the stack and layout of `auth-service` (Python 3.14, uv, async FastAPI,
+  `src/chat_service/` with `api/` and `core/`; layers `api/` → `services/` → `db/` as they come; ruff + mypy
+  strict + pytest in CI, JSON logs). See README.md for the layout, settings and commands. Look at https://github.com/jzviagin-chat-app/auth-service for the conventions.
+- `/ws` is still a **placeholder** echo socket (`api/echo.py`) plus `GET /healthz`, used to prove the ingress,
+  load balancing and deploy pipeline. Deployed as `k8s/chat.yaml` in chat-infra (2 pods on workers, env
+  `POD_NAME`, `NODE_NAME`, `INSTANCE`, `INSTANCE_ID`, `REDIS_URL=redis://redis:6379/0`).
+- Next: the gateway (the next PR) replaces the echo socket. Then `gateway/` and `chat/` modules
+  that never import each other (PLAN.md §4.1).
 - The real service is **phase 9** in PLAN.md: messaging design in PLAN.md section 4, data model in section 5.1
   and `docs/CASSANDRA.md` (chat-infra), contracts in ARCHITECTURE.md section 5.
-- When it is rebuilt, use the same stack and layout as `auth-service` (Python 3.14, uv, async FastAPI,
-  `src/` layout, `api/` → `services/` → `db/`, ruff + mypy strict + pytest in CI, JSON logs). Look at
-  https://github.com/jzviagin-chat-app/auth-service for the conventions.
+- Before every commit run: `uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest`.
 
 ## E2E
-**None yet.** This repo is still the placeholder echo server; CI only checks `python3 -m py_compile app.py` and
-builds the image. There are no unit or e2e tests and no way to start the system for tests here. E2E tests come
-with the real service (phase 9 in PLAN.md). When this section gets filled in, it should say how to start the
+**None yet.** CI runs lint, format, types and unit tests and builds the image; there are no e2e tests and no
+way to start the system for tests here yet. E2E tests come with the real service (phase 9 in PLAN.md). When this section gets filled in, it should say how to start the
 service and the things it needs (Redis, Cassandra, auth-service for tokens) and how to run the tests.
 
 ## Working with the owner
