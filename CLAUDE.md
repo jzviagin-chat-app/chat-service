@@ -73,6 +73,8 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
 - **`async def` only for functions that really wait** (Redis, network, sleep, a lock, awaiting a task).
   Everything that returns right away is a plain `def`: state reads, registering listeners, event callbacks,
   handing work off with `spawn` / a task (e.g. the holder-channel handler and the Redis state handler).
+  Exception: an `async def` required by an interface stays async (FastAPI routes, where a plain `def` runs
+  in a thread pool; the chat handler type, which later handlers will await in).
 - **Infrastructure managers are generic** (e.g. `core/redis_manager.py`): no business logic, no keys or
   devices; they own their own state (open/closed, connections, probes) and decide it alone. Others call
   their generic API and make the business decisions (e.g. the gateway decides outage mode).
