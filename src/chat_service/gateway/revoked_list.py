@@ -32,11 +32,14 @@ class RevokedList:
     def __len__(self) -> int:
         return len(self._expiry)
 
-    def add(self, device_id: str) -> None:
-        """The device was seen signed out. A known, unexpired entry keeps its expiry."""
-        if not self.has(device_id):
-            self._expiry[device_id] = self._clock() + self._ttl
-            REVOKED_CACHED.set(len(self._expiry))
+    def add(self, device_id: str) -> bool:
+        """The device was seen signed out. A known, unexpired entry keeps its expiry.
+        Returns True when the device was new to the list."""
+        if self.has(device_id):
+            return False
+        self._expiry[device_id] = self._clock() + self._ttl
+        REVOKED_CACHED.set(len(self._expiry))
+        return True
 
     def has(self, device_id: str) -> bool:
         expiry = self._expiry.get(device_id)

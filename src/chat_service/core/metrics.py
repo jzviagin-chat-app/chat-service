@@ -33,8 +33,8 @@ CLOSES = Counter(
 )
 REVOKED_HITS = Counter(
     "gateway_revoked_hits_total",
-    "Signed-out devices found, by source (connect, renewal, frame, minute, push; cache when "
-    "the local revoked list answered)",
+    "Signed-out devices found, by source (connect, renewal, frame, minute, push, scan; cache "
+    "when the local revoked list answered)",
     ["source"],
 )
 REFUSED_FRAMES = Counter(

@@ -72,6 +72,11 @@ class DeviceSocket:
     def device_id(self) -> str | None:
         return self.claims.device_id if self.claims else None
 
+    @property
+    def closing(self) -> bool:
+        """close() has started, or the app went away: nothing more will be sent."""
+        return self._closing
+
     # ---- lifecycle ----
 
     async def run(self) -> None:

@@ -7,7 +7,8 @@ outage mode.
   revoked loop       every 60 s: the local revoked list, then ONE MGET of the other sockets'
                      revoked:device:<did> keys (R4.3)
   revoked scan       at startup (before sockets are accepted) and every 300 s: every
-                     revoked:device:* key into the local revoked list (R4.5)
+                     revoked:device:* key into the local revoked list; a device found that is
+                     connected here is signed out at once (R4.5)
   holder channel     gateway:<id>, through the RedisManager: close_device from auth-service (R2.4)
   outage mode        R8: on when the RedisManager opens; off when the manager is closed and a
                      heartbeat round rewrote every conn: key. Then every socket gets one `resync`.
@@ -274,7 +275,7 @@ class Gateway:
 
     async def _scan(self) -> None:
         began = time.monotonic()
-        await self.registry.scan_revoked()
+        await self.registry.scan_revoked(lambda device_id: self._learned_revoked(device_id, "scan"))
         REVOKED_SCAN_SECONDS.observe(time.monotonic() - began)  # completed scans only
 
     # ---- outage mode (R8) ----
@@ -336,10 +337,21 @@ class Gateway:
             if kind != "close_device" or not isinstance(message.get("device_id"), str):
                 log.debug("ignored channel message", extra={"message_type": str(kind)[:32]})
                 return
-            # Remembered even if the device isn't here (any more): it may connect to us next.
-            self.revoked.add(message["device_id"])
-            sock = self.sockets.get(message["device_id"])
-            if sock is None:
-                return  # not ours (any more): nothing to close
-            REVOKED_HITS.labels("push").inc()
-            self.spawn(sock, sock.sign_out())
+            self._learned_revoked(message["device_id"], "push")
+
+    # ---- devices learned to be signed out without a check of our own ----
+
+    def _learned_revoked(self, device_id: str, source: str) -> None:
+        """A close_device push or the scan named this device (R4.5): remember it, even if it isn't
+        here (it may connect to us next), and sign it out at once if it is connected here.
+        Only for a device new to the list: one already there was refused, or signed out, by
+        whoever added it (a check or the sweep close the socket themselves). A socket already
+        closing is left alone, so nothing is signed out or counted twice. Plain def: the
+        sign-out runs in a task of its own."""
+        if not self.revoked.add(device_id):
+            return
+        sock = self.sockets.get(device_id)
+        if sock is None or sock.closing:
+            return
+        REVOKED_HITS.labels(source).inc()
+        self.spawn(sock, sock.sign_out())

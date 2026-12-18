@@ -17,7 +17,7 @@ local RevokedList first (no Redis call on a hit), then Redis. The checks made fo
 
 import contextlib
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
@@ -160,13 +160,14 @@ class Registry:
                 hits[device_id] = Revoked.REDIS
         return hits
 
-    async def scan_revoked(self) -> None:
-        """Add every revoked:device:* key in Redis to the local list (SCAN, 1000 per batch).
-        Raises RedisManagerError when skipped or failed; what was found until then is kept."""
+    async def scan_revoked(self, found: Callable[[str], None]) -> None:
+        """Hand every revoked:device:* key in Redis to `found` as a device id (SCAN, 1000 per
+        batch); the hub adds it to the local list and signs the device out if it is here.
+        Raises RedisManagerError when skipped or failed; what was handed over until then is kept."""
 
         def add_batch(keys: list[str]) -> None:
             for key in keys:
-                self.revoked.add(key.removeprefix(REVOKED_KEY_PREFIX))
+                found(key.removeprefix(REVOKED_KEY_PREFIX))
 
         await self._redis.scan(f"{REVOKED_KEY_PREFIX}*", SCAN_BATCH, add_batch)
 

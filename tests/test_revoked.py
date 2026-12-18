@@ -64,14 +64,14 @@ class Clock:
 def test_an_entry_expires_17_min_after_it_was_first_seen() -> None:
     clock = Clock()
     revoked = RevokedList(clock=clock)
-    revoked.add("d1")
+    assert revoked.add("d1") is True  # new
     clock.now += 600
-    revoked.add("d1")  # seen again: NOT extended
+    assert revoked.add("d1") is False  # seen again: NOT extended
     clock.now += 419
     assert revoked.has("d1")  # 1019 s after the first sighting
     clock.now += 1
     assert not revoked.has("d1")  # 1020 s: gone, even before a purge
-    revoked.add("d1")  # seen again after expiry: a new entry
+    assert revoked.add("d1") is True  # seen again after expiry: a new entry
     assert revoked.has("d1")
 
 
@@ -196,6 +196,56 @@ async def test_the_periodic_scan_runs_on_its_own(start_server: StartServer, redi
         return server.gateway.revoked.has(device_id)
 
     await eventually(scanned)
+
+
+@needs_redis
+async def test_a_device_the_scan_finds_connected_here_is_signed_out_at_once(
+    server: Server, connect_device: Connect, redis: Redis
+) -> None:
+    device = await connect_device(server)
+    await redis.set(f"revoked:device:{device.device_id}", "1")
+    before = (hits("scan"), hits("minute"))
+    await server.gateway.revoked_scan_round()  # not the minute sweep
+    assert await frames_until_closed(device.ws) == ([{"type": "signed_out"}], 4004)
+    assert (hits("scan"), hits("minute")) == (before[0] + 1, before[1])
+
+
+@needs_redis
+async def test_a_device_a_check_signed_out_is_not_signed_out_or_counted_again(
+    server: Server, connect_device: Connect, redis: Redis
+) -> None:
+    device = await connect_device(server)
+    await redis.set(f"revoked:device:{device.device_id}", "1")
+    before = (hits("frame"), hits("scan"), hits("push"))
+    await send(device.ws, {"type": "ping"})  # the frame check finds it and signs it out
+
+    async def found_by_the_check() -> bool:
+        return server.gateway.revoked.has(device.device_id)
+
+    await eventually(found_by_the_check)
+    await server.gateway.revoked_scan_round()  # finds it again (the socket may still be open)
+    await redis.publish(
+        f"gateway:{server.gateway.gateway_id}",
+        json.dumps({"type": "close_device", "device_id": device.device_id}),
+    )
+    assert await frames_until_closed(device.ws) == ([{"type": "signed_out"}], 4004)
+    assert (hits("frame"), hits("scan"), hits("push")) == (before[0] + 1, before[1], before[2])
+
+
+@needs_redis
+async def test_a_push_then_the_scan_sign_out_and_count_once(
+    server: Server, connect_device: Connect, redis: Redis
+) -> None:
+    device = await connect_device(server)
+    await redis.set(f"revoked:device:{device.device_id}", "1")
+    before = (hits("push"), hits("scan"))
+    server.gateway._on_channel_message(
+        f"gateway:{server.gateway.gateway_id}",
+        json.dumps({"type": "close_device", "device_id": device.device_id}),
+    )
+    await server.gateway.revoked_scan_round()  # same moment: the sign-out task hasn't run yet
+    assert await frames_until_closed(device.ws) == ([{"type": "signed_out"}], 4004)
+    assert (hits("push"), hits("scan")) == (before[0] + 1, before[1])
 
 
 # ---- while Redis is unavailable ----

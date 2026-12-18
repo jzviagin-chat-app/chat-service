@@ -149,6 +149,11 @@ accepted, unless the local list knows the device.
      batch by batch (the event loop runs in between); one that fails midway keeps what it found and
      counts as one failure.
 
+   A device that a push or the scan adds to the list and that is connected to this pod is signed
+   out at once (R4.4; counted as `push` / `scan`), not at the next minute sweep. Only a device new to
+   the list, and not a socket already closing: one a check found is closed by that check (counted
+   once). The minute sweep (3.) stays: it catches a lost push within ~1 min.
+
 ### R5. Keepalive
 1. The app's `{"type":"ping"}` is answered with `{"type":"pong"}` (also while `auth_required`).
 2. WebSocket-level ping/pong is done by uvicorn, not by the gateway: see §6.
@@ -255,7 +260,7 @@ the manager opens** (and only then).
    convention), in the same process. Not on 8000: the ingress routes `/` to port 8000, so anything there
    is public; 9100 isn't routed. Metrics: `gateway_open_sockets`, `gateway_unauthenticated_sockets` (gauges),
    `gateway_closes_total{code}` (codes we close with; `client` when the app closed),
-   `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`; `cache` when
+   `gateway_revoked_hits_total{source}` (`connect`, `renewal`, `frame`, `minute`, `push`, `scan`; `cache` when
    the local revoked list answered), `gateway_revoked_cached` (gauge: entries in the local list),
    `gateway_revoked_scan_seconds` (histogram: duration of completed revoked scans),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
