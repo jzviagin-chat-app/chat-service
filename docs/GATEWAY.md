@@ -194,6 +194,8 @@ the manager opens** (and only then).
 
    The marker `revoked:synced` is not used any more (owner, 2026-12-18; auth-service stops writing
    it): after a Redis data loss the local revoked list (R4.5) still knows every device the pod saw.
+   Not in it: a device signed out on another pod after this pod's last scan (≤ 5 min); it is caught
+   once auth-service's per-minute resync has rewritten the revoked keys (auth must keep that resync).
 2. **Timeouts and retry:** each Redis call has a `REDIS_TIMEOUT_SECONDS` (0.5) timeout (redis-py's own
    retries are off). Checks made for a device (the revoked check on connect, renewal and each frame)
    retry once; if both attempts fail the check accepts (§5.1); both attempts count toward the 3.
@@ -293,9 +295,9 @@ every other type gets `[]`. `healthy()` is always true.
 |---|---|---|
 | `conn:<device_id>` | the holder's gateway id, `EX 90`, refreshed every 10 s | the gateway |
 | `revoked:device:<device_id>` | `"1"`, 17 min; exists = signed out (GET, MGET, SCAN; kept in the local revoked list, R4) | auth-service (read only here) |
+| channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
 
 `revoked:synced` is no longer read by the gateway (2026-12-18).
-| channel `gateway:<gateway_id>` | messages below, compact JSON | auth-service (later chat); probes: the gateway itself |
 
 Channel messages:
 - `{"type":"close_device","device_id":"<id>"[,"traceparent":"…"]}`: sign the device out (from auth).
