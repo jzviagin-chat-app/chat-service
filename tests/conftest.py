@@ -361,13 +361,15 @@ async def enter_outage(gateway: Gateway) -> None:
     OUTAGE_HEARTBEAT_INTERVAL_SECONDS)."""
     manager = gateway.redis
     good = manager.client
-    manager.client = dead_redis()
+    dead = dead_redis()
+    manager.client = dead
     try:
         while not manager.is_open:
             with contextlib.suppress(RedisManagerError):
                 await manager.get("any")
     finally:
         manager.client = good
+        await dead.aclose()
     assert gateway.outage
 
 
