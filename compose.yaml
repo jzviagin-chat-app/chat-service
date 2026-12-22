@@ -1,9 +1,31 @@
 # Local development dependencies. Start: docker compose up -d   Stop: docker compose down
-# Same version and settings as the cluster (k8s/redis.yaml in chat-infra): no persistence, only
-# rebuildable state. db 2 = development (like the cluster's shared db), db 15 = tests (wiped by them).
 services:
+  # Same version and settings as the cluster (k8s/redis.yaml in chat-infra): no persistence, only
+  # rebuildable state. db 2 = development (like the cluster's shared db), db 15 = tests (wiped by them).
   redis:
     image: redis:7.4-alpine
     command: ["--save", "", "--appendonly", "no"]
     ports:
       - "6379:6379"
+
+  # Same version and datacenter name as the cluster (k8s/chat-db-cassandra.yaml in chat-infra), with a
+  # smaller heap. No password locally (the cluster has one: CASSANDRA_USERNAME / CASSANDRA_PASSWORD).
+  # Takes ~1 min to start: wait until `docker compose ps` says "healthy". Keyspaces: README.
+  # No volume: the data is gone after `docker compose down` (recreate the keyspace, README).
+  cassandra:
+    image: cassandra:5.0.9
+    environment:
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 200M
+      CASSANDRA_DC: dc1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    ports:
+      - "9042:9042"
+    volumes:
+      - ./tests/cql:/schema:ro  # the tables (schema.cql) for `cqlsh -f`, README
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT release_version FROM system.local' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s

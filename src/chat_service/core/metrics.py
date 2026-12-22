@@ -39,7 +39,8 @@ REVOKED_HITS = Counter(
 )
 REFUSED_FRAMES = Counter(
     "gateway_refused_frames_total",
-    "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required)",
+    "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required, "
+    "unknown_type)",
     ["reason"],
 )
 REDIS_OUTAGE = Gauge("gateway_redis_outage", "1 while the gateway is in Redis outage mode")
@@ -91,3 +92,20 @@ class MetricsServer:
             self._thread.join()
 
         await asyncio.to_thread(shut_down)
+
+
+# ---- the chat module (docs/CHAT.md R4) ----
+CHAT_REQUESTS = Counter(
+    "chat_requests_total",
+    "Chat requests answered, by type (create_conversation, send) and outcome (ok, "
+    "invalid_request, unknown_user, unavailable)",
+    ["type", "outcome"],
+)
+CHAT_USER_CHECKS = Counter(
+    "chat_user_checks_total",
+    "auth-service user checks, by outcome (active, blocked, unknown, error)",
+    ["outcome"],
+)
+CHAT_CASSANDRA_UNAVAILABLE = Gauge(
+    "chat_cassandra_unavailable", "1 while Cassandra can't be used (not connected yet, or open)"
+)

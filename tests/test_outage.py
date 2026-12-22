@@ -173,8 +173,9 @@ async def test_the_outage_rule_while_on(
     )
     fresh = await connect_device(server)
     await enter_outage(server.gateway)
-    await send(fresh.ws, {"type": "send", "ref": 1})  # iat under 120 s: forwarded (stub answers)
-    assert await recv(fresh.ws) == {"type": "error", "error": "unavailable", "ref": 1}
+    await send(fresh.ws, {"type": "send", "ref": 1})  # iat under 120 s: forwarded (chat answers)
+    reply = await recv(fresh.ws)
+    assert (reply["type"], reply["error"], reply["ref"]) == ("error", "unavailable", 1)
     await send(old.ws, {"type": "send", "ref": 2})  # iat too old: renew first
     frames, code = await frames_until_closed(old.ws)
     assert frames == [{"type": "auth_required"}, {"type": "error", "error": "token_expired"}]
@@ -212,7 +213,7 @@ async def test_a_renewal_lets_frames_through_again_while_on(
     await send(device.ws, auth_frame(fake_auth.token(device_id=device_id)))
     assert (await recv(device.ws))["type"] == "auth_ok"
     await send(device.ws, {"type": "send", "ref": 2})
-    assert await recv(device.ws) == {"type": "error", "error": "unavailable", "ref": 2}
+    assert (await recv(device.ws))["ref"] == 2  # forwarded: chat answered
 
 
 async def test_heartbeat_every_3_s_while_on_10_s_otherwise(

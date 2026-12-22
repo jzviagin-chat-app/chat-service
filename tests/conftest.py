@@ -2,13 +2,18 @@
 
 Most gateway tests run the real thing: the app inside a real uvicorn server (in this test's event
 loop, on a free port), a real WebSocket client, and a real Redis (db 15, wiped by the tests). Only
-auth-service is faked: a JWKS served by an httpx MockTransport, with tokens signed by a key made
-for the test run.
+auth-service is faked: a JWKS and the internal user check served by an httpx MockTransport, with
+tokens signed by a key made for the test run.
+
+Cassandra: the running servers get a CassandraManager that never connects, unless a test passes
+CASSANDRA_HOSTS. The Cassandra tests use a real Cassandra (TEST_CASSANDRA_HOSTS) and their own
+keyspace (`chat_test`, tables from tests/cql/schema.cql); they are skipped without it.
 """
 
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -32,7 +37,8 @@ from redis.asyncio import Redis
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
-from chat_service.config import get_settings
+from chat_service.config import Settings, get_settings
+from chat_service.core.cassandra_manager import CassandraManager, connect_driver
 from chat_service.core.redis_manager import RedisManagerError
 from chat_service.gateway.hub import Gateway
 from chat_service.server import websocket_limits
@@ -48,6 +54,18 @@ _TEST_REDIS = TEST_REDIS_URL or "redis://localhost:6379/15"
 # Required by Settings. Set before chat_service.main is imported anywhere (it builds the app at
 # import), which is why this file imports it only inside fixtures.
 os.environ.setdefault("SHARED_REDIS_URL", _TEST_REDIS)
+INTERNAL_TOKEN = "test-internal-token"
+os.environ.setdefault("INTERNAL_API_TOKEN", INTERNAL_TOKEN)
+
+# A Cassandra for the tests (e.g. 127.0.0.1 with compose.yaml): they create and use their own
+# keyspace, never `chat`.
+TEST_CASSANDRA_HOSTS = os.environ.get("TEST_CASSANDRA_HOSTS")
+TEST_CASSANDRA_PORT = int(os.environ.get("TEST_CASSANDRA_PORT", "9042"))
+TEST_KEYSPACE = "chat_test"
+needs_cassandra = pytest.mark.skipif(
+    not TEST_CASSANDRA_HOSTS,
+    reason="TEST_CASSANDRA_HOSTS not set (see README, 'Everyday commands')",
+)
 
 JWKS_URL = "http://auth.test/auth/.well-known/jwks.json"
 ISSUER = "auth-service"
@@ -61,9 +79,21 @@ def settings_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[py
     """Settings read only from the environment (run where there is no .env file), re-read for each
     test. Tests set env vars on the returned monkeypatch; every change is undone afterwards."""
     monkeypatch.chdir(tmp_path)
-    for name in ("ENVIRONMENT", "LOG_LEVEL", "POD_NAME", "OTEL_EXPORTER_OTLP_ENDPOINT"):
+    for name in (
+        "ENVIRONMENT",
+        "LOG_LEVEL",
+        "POD_NAME",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "CASSANDRA_HOSTS",
+        "CASSANDRA_PORT",
+        "CASSANDRA_KEYSPACE",
+        "CASSANDRA_USERNAME",
+        "CASSANDRA_PASSWORD",
+        "AUTH_INTERNAL_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SHARED_REDIS_URL", _TEST_REDIS)
+    monkeypatch.setenv("INTERNAL_API_TOKEN", INTERNAL_TOKEN)
     get_settings.cache_clear()
     yield monkeypatch
     get_settings.cache_clear()
@@ -108,17 +138,23 @@ class SigningKey:
 
 @dataclass
 class FakeAuth:
-    """auth-service's JWKS endpoint. `up = False` makes it unreachable; `fetches` counts calls."""
+    """auth-service's JWKS endpoint. `up = False` makes it unreachable; `fetches` counts calls.
+    Also its internal user check: `users` maps user ids to "active" / "blocked" (others: 404);
+    `user_checks` counts the calls."""
 
     keys: list[SigningKey] = field(default_factory=lambda: [SigningKey()])
     up: bool = True
     fetches: int = 0
+    users: dict[str, str] = field(default_factory=dict)
+    user_checks: int = 0
 
     @property
     def key(self) -> SigningKey:
         return self.keys[0]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/internal/users/"):
+            return self.user_check(request)
         self.fetches += 1
         if not self.up:
             raise httpx.ConnectError("auth-service is down", request=request)
@@ -126,6 +162,16 @@ class FakeAuth:
             "keys": [{**k.jwk, "kid": k.kid, "alg": "EdDSA", "use": "sig"} for k in self.keys]
         }
         return httpx.Response(200, json=document)
+
+    def user_check(self, request: httpx.Request) -> httpx.Response:
+        self.user_checks += 1
+        if request.headers.get("X-Internal-Token") != INTERNAL_TOKEN:
+            return httpx.Response(401, json={"error": "unauthorized"})
+        user_id = request.url.path.removeprefix("/internal/users/")
+        status = self.users.get(user_id)
+        if status is None:
+            return httpx.Response(404, json={"error": "unknown_user", "message": "no such user"})
+        return httpx.Response(200, json={"user_id": user_id, "status": status})
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -164,6 +210,7 @@ def fake_auth(monkeypatch: pytest.MonkeyPatch) -> FakeAuth:
 
     auth = FakeAuth()
     monkeypatch.setattr(main, "make_jwks_transport", auth.transport)
+    monkeypatch.setattr(main, "make_auth_internal_transport", auth.transport)
     return auth
 
 
@@ -225,6 +272,8 @@ async def start_server(
 
     async def start(**env: str) -> Server:
         settings_env.setenv("POD_NAME", f"test-{uuid.uuid4().hex[:8]}")  # own channel per test
+        if "CASSANDRA_HOSTS" not in env:  # no Cassandra: the chat module answers unavailable
+            settings_env.setattr(main, "make_cassandra_manager", never_connecting_cassandra)
         for name, value in {**_TEST_ENV, **env}.items():
             settings_env.setenv(name, value)
         get_settings.cache_clear()
@@ -342,6 +391,80 @@ async def eventually(check: Callable[[], Awaitable[bool]], wait: float = 3.0) ->
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached in time")
         await asyncio.sleep(0.02)
+
+
+# ---- Cassandra ----
+
+
+def _refuse_connection() -> Any:
+    raise ConnectionRefusedError("no Cassandra in this test")
+
+
+def never_connecting_cassandra(settings: Settings, tracer: Any = None) -> CassandraManager:
+    """A CassandraManager whose first connection never succeeds (one attempt, then it waits)."""
+    return CassandraManager(
+        _refuse_connection,
+        call_timeout_seconds=1,
+        failure_threshold=3,
+        connect_retry_seconds=3600,
+        probe_interval_seconds=3600,
+        outage_probe_interval_seconds=3600,
+    )
+
+
+def _cql_statements(path: Path) -> list[str]:
+    """The statements of a .cql file (comments dropped, split on `;`)."""
+    lines = [line.split("--", 1)[0] for line in path.read_text().splitlines()]
+    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+
+
+@pytest.fixture(scope="session")
+def cassandra_keyspace() -> str:
+    """The test keyspace with the tables of tests/cql/schema.cql (created once per run)."""
+    assert TEST_CASSANDRA_HOSTS
+    from cassandra.cluster import Cluster
+
+    cluster = Cluster(TEST_CASSANDRA_HOSTS.split(","), port=TEST_CASSANDRA_PORT)
+    try:
+        session = cluster.connect()
+        session.execute(
+            f"CREATE KEYSPACE IF NOT EXISTS {TEST_KEYSPACE} WITH replication = "
+            "{'class': 'SimpleStrategy', 'replication_factor': 1}"
+        )
+        session.set_keyspace(TEST_KEYSPACE)
+        for statement in _cql_statements(Path(__file__).parent / "cql" / "schema.cql"):
+            session.execute(statement)
+    finally:
+        cluster.shutdown()
+    return TEST_KEYSPACE
+
+
+def connect_test_cassandra(keyspace: str) -> Any:
+    assert TEST_CASSANDRA_HOSTS
+    return connect_driver(
+        TEST_CASSANDRA_HOSTS.split(","), TEST_CASSANDRA_PORT, keyspace, None, None, 5.0
+    )
+
+
+@pytest.fixture
+async def cassandra(cassandra_keyspace: str) -> AsyncIterator[CassandraManager]:
+    """A real CassandraManager on the test keyspace, connected."""
+    manager = CassandraManager(
+        functools.partial(connect_test_cassandra, cassandra_keyspace),
+        call_timeout_seconds=5,
+        failure_threshold=3,
+        connect_retry_seconds=0.5,
+        probe_interval_seconds=3600,
+        outage_probe_interval_seconds=3600,
+    )
+    manager.start()
+
+    async def connected() -> bool:
+        return manager.connected
+
+    await eventually(connected, wait=30)
+    yield manager
+    await manager.stop()
 
 
 # Nothing listens on port 1: every command fails at once ("connection refused").

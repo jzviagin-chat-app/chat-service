@@ -97,8 +97,8 @@ async def test_a_renewal_within_the_grace_keeps_the_socket(
     await send(device.ws, auth_frame(fake_auth.token(device_id=device_id)))
     assert (await recv(device.ws))["type"] == "auth_ok"
     await asyncio.sleep(0.7)  # past the grace: not closed
-    await send(device.ws, {"type": "send", "ref": 2})  # forwarded again (the stub answers)
-    assert await recv(device.ws) == {"type": "error", "error": "unavailable", "ref": 2}
+    await send(device.ws, {"type": "send", "ref": 2})  # forwarded again (chat answers)
+    assert (await recv(device.ws))["ref"] == 2
 
 
 async def test_every_frame_checks_expiry_too(
@@ -299,11 +299,84 @@ async def test_a_failing_handler_answers_unavailable(
     await assert_open(device.ws)
 
 
-async def test_the_chat_stub(server: Server, connect_device: Connect) -> None:
+async def test_the_chat_module_answers_send_unavailable(
+    server: Server, connect_device: Connect
+) -> None:
     device = await connect_device(server)
-    await send(device.ws, {"type": "typing"})  # no answer from the stub
     await send(device.ws, {"type": "send", "ref": 9})
-    assert await recv(device.ws) == {"type": "error", "error": "unavailable", "ref": 9}
+    assert await recv(device.ws) == {
+        "type": "error",
+        "error": "unavailable",
+        "ref": 9,
+        "message": "messages are not available yet",
+    }
+
+
+async def test_create_conversation_is_forwarded(server: Server, connect_device: Connect) -> None:
+    chat = FakeChat()
+    server.gateway.handler = chat.handle
+    device = await connect_device(server)
+    frame = {"type": "create_conversation", "ref": "c", "user_id": "u"}
+    await send(device.ws, frame)
+    assert await recv(device.ws) == {"type": "ack", "ref": "c"}
+    assert chat.envelopes[0]["frame"] == frame
+
+
+async def test_create_conversation_without_cassandra_is_unavailable(
+    server: Server, connect_device: Connect
+) -> None:
+    device = await connect_device(server)  # the test server's Cassandra never connects
+    await send(device.ws, {"type": "create_conversation", "ref": 1, "user_id": str(uuid.uuid7())})
+    assert await recv(device.ws) == {
+        "type": "error",
+        "ref": 1,
+        "error": "unavailable",
+        "message": "try again later",
+    }
+
+
+# ---- requests of unknown types (R7.5) ----
+
+
+async def test_an_unknown_type_with_a_ref_gets_unknown_type(
+    server: Server, connect_device: Connect
+) -> None:
+    chat = FakeChat()
+    server.gateway.handler = chat.handle
+    device = await connect_device(server)
+    await send(device.ws, {"type": "rename_chat", "ref": [1, "x"]})
+    assert await recv(device.ws) == {
+        "type": "error",
+        "ref": [1, "x"],
+        "error": "unknown_type",
+        "message": "unknown frame type",
+    }
+    assert chat.envelopes == []  # not forwarded
+    await assert_open(device.ws)
+
+
+async def test_an_unknown_type_without_a_ref_is_ignored(
+    server: Server, connect_device: Connect
+) -> None:
+    chat = FakeChat()
+    server.gateway.handler = chat.handle
+    device = await connect_device(server)
+    await send(device.ws, {"type": "typing"})
+    await assert_open(device.ws)  # the pong is the next frame: nothing was answered
+    assert chat.envelopes == []
+
+
+async def test_an_unknown_type_needs_no_valid_token(
+    start_server: StartServer, connect_device: Connect, fake_auth: FakeAuth
+) -> None:
+    server = await start_server(TOKEN_LEEWAY_SECONDS="0", RENEWAL_GRACE_SECONDS="5")
+    device_id = str(uuid.uuid7())
+    device = await connect_device(
+        server, device_id=device_id, token=fake_auth.token(device_id=device_id, ttl=1)
+    )
+    assert await recv(device.ws, wait=3) == {"type": "auth_required"}
+    await send(device.ws, {"type": "nope", "ref": 1})
+    assert (await recv(device.ws))["error"] == "unknown_type"  # not auth_required
 
 
 async def test_a_handler_error_log_has_the_type_but_not_the_message(

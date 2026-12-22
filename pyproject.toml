@@ -5,6 +5,7 @@ description = "Real-time messaging over WebSockets: the gateway (sockets, tokens
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
+    "cassandra-driver>=3.30.1",
     "fastapi>=0.168.1",
     "httpx>=0.29.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.46.1",
@@ -59,6 +60,10 @@ python_version = "3.14"
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["chat_service"]
+
+[[tool.mypy.overrides]]         # cassandra-driver ships no type hints
+module = ["cassandra", "cassandra.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"           # `async def test_...` just works

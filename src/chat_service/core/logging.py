@@ -54,11 +54,12 @@ class JsonFormatter(logging.Formatter):
 
 
 class _DropHealthChecks(logging.Filter):
-    """Kubernetes probes hit /healthz every few seconds: keep them out of the logs."""
+    """Kubernetes probes hit /healthz and /livez every few seconds: keep them out of the logs."""
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
-        return "/healthz" not in record.getMessage()
+        message = record.getMessage()
+        return "/healthz" not in message and "/livez" not in message
 
 
 def setup_logging(level: str, service: str, pod: str) -> None:

@@ -337,6 +337,11 @@ class DeviceSocket:
         if kind == protocol.PING:
             await self.send(protocol.PONG_FRAME)
             return
+        if kind not in protocol.CHAT_TYPES:  # R7.5: before the token rules (no token needed)
+            REFUSED_FRAMES.labels("unknown_type").inc()
+            if "ref" in frame:
+                await self.send(protocol.unknown_type(frame))
+            return
         if self.awaiting_renewal:
             REFUSED_FRAMES.labels("auth_required").inc()
             if not just_required:

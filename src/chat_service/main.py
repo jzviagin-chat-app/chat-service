@@ -4,19 +4,24 @@ main.py is the only place that knows both halves: it builds the chat module and 
 `handle` function to the gateway (docs/GATEWAY.md §3). gateway/ and chat/ never import each other.
 """
 
+import functools
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from opentelemetry.trace import Tracer
 
 from chat_service.api import health
-from chat_service.chat.stub import ChatStub
+from chat_service.chat.conversations import ConversationStore
+from chat_service.chat.module import ChatModule
+from chat_service.chat.users import AuthUsers
 from chat_service.config import Settings, get_settings
 from chat_service.core import tracing
+from chat_service.core.cassandra_manager import CassandraManager, connect_driver
 from chat_service.core.logging import setup_logging
-from chat_service.core.metrics import MetricsServer
+from chat_service.core.metrics import CHAT_CASSANDRA_UNAVAILABLE, MetricsServer
 from chat_service.core.redis_manager import RedisManager
 from chat_service.gateway import routes
 from chat_service.gateway.hub import Gateway
@@ -28,6 +33,34 @@ log = logging.getLogger(__name__)
 def make_jwks_transport() -> httpx.AsyncBaseTransport | None:
     """How the JWKS is fetched: None = real HTTP. The tests swap in a fake auth-service."""
     return None
+
+
+def make_auth_internal_transport() -> httpx.AsyncBaseTransport | None:
+    """How auth-service's internal API is called: None = real HTTP. The tests swap in a fake."""
+    return None
+
+
+def make_cassandra_manager(settings: Settings, tracer: Tracer) -> CassandraManager:
+    """The one CassandraManager of the process (docs/CHAT.md C1). The tests swap it."""
+    password = settings.cassandra_password
+    connect = functools.partial(
+        connect_driver,
+        settings.cassandra_host_list,
+        settings.cassandra_port,
+        settings.cassandra_keyspace,
+        settings.cassandra_username,
+        password.get_secret_value() if password is not None else None,
+        settings.cassandra_timeout_seconds,
+    )
+    return CassandraManager(
+        connect,
+        call_timeout_seconds=settings.cassandra_timeout_seconds,
+        failure_threshold=settings.cassandra_failure_threshold,
+        connect_retry_seconds=settings.cassandra_connect_retry_seconds,
+        probe_interval_seconds=settings.cassandra_probe_interval_seconds,
+        outage_probe_interval_seconds=settings.cassandra_outage_probe_interval_seconds,
+        tracer=tracer,
+    )
 
 
 def make_redis_manager(settings: Settings) -> RedisManager:
@@ -50,7 +83,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     provider = tracing.make_tracer_provider(settings)
     if provider is not None:
         tracing.instrument_redis(provider)  # before the Redis client is created
+    tracer = tracing.get_tracer(provider)
     redis = make_redis_manager(settings)
+    # The chat module: Cassandra connects in the background (the pod never waits for it).
+    cassandra = make_cassandra_manager(settings, tracer)
+    auth_http = httpx.AsyncClient(
+        timeout=settings.auth_internal_timeout_seconds, transport=make_auth_internal_transport()
+    )
+    chat = ChatModule(
+        ConversationStore(cassandra),
+        AuthUsers(
+            auth_http,
+            settings.auth_internal_url,
+            settings.internal_api_token.get_secret_value(),
+            tracer,
+        ),
+        connected=lambda: cassandra.connected,
+    )
+    CHAT_CASSANDRA_UNAVAILABLE.set_function(lambda: 0.0 if cassandra.available else 1.0)
+    app.state.chat = chat
+    app.state.chat_healthy = chat.healthy
     http = httpx.AsyncClient(timeout=settings.jwks_timeout_seconds, transport=make_jwks_transport())
     jwks = Jwks(
         http,
@@ -61,13 +113,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     verifier = TokenVerifier(
         jwks, issuer=settings.jwt_issuer, leeway_seconds=settings.token_leeway_seconds
     )
-    gateway = Gateway(
-        settings, redis, verifier, app.state.chat.handle, tracing.get_tracer(provider)
-    )
+    gateway = Gateway(settings, redis, verifier, chat.handle, tracer)
     app.state.gateway = gateway
     metrics_server = MetricsServer.start(settings.metrics_port)
     app.state.metrics_port = metrics_server.port  # the real one when METRICS_PORT=0
     try:
+        cassandra.start()  # returns at once; /healthz stays 503 until it has connected
         await redis.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
         await gateway.start()  # the first revoked scan, before any socket is accepted
         log.info("started", extra={"environment": settings.environment})
@@ -76,6 +127,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await metrics_server.stop()
         await http.aclose()
+        await auth_http.aclose()
+        await cassandra.stop()
         await redis.stop()  # unsubscribes, closes the client
         if provider is not None:
             await tracing.shutdown(provider)  # send the spans still waiting
@@ -95,8 +148,8 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json" if dev else None,
     )
-    app.state.chat = ChatStub()
-    app.state.chat_healthy = app.state.chat.healthy
+    # Replaced by the chat module's healthy() at startup (lifespan): not ready before that.
+    app.state.chat_healthy = lambda: False
     app.include_router(health.router)
     app.include_router(routes.router)
     return app

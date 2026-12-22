@@ -17,6 +17,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
+    SecretStr,
     StringConstraints,
     ValidationError,
     model_validator,
@@ -29,6 +30,8 @@ REVOKED_TTL_SECONDS = 1020
 # A Redis URL: redis:// or rediss:// (TLS) and something after it. An empty value is refused here,
 # with a message naming the variable, instead of failing later inside redis-py.
 RedisUrl = Annotated[str, StringConstraints(pattern=r"^rediss?://.+")]
+# A value that must not be empty (after trimming spaces).
+NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class Settings(BaseSettings):
@@ -92,6 +95,46 @@ class Settings(BaseSettings):
     # During a Redis outage revoked devices can't be seen: frames are forwarded only for tokens
     # issued less than this long ago (an honest app renews; a revoked device can't get a token).
     outage_token_max_age: PositiveFloat = 120.0
+
+    # ---- Cassandra (the chat module's data, docs/CHAT.md C1) ----
+    # Contact points, comma-separated; the driver finds the other nodes itself.
+    cassandra_hosts: NonEmpty = "cassandra.chat-db.svc.cluster.local"
+    cassandra_port: int = Field(default=9042, ge=1, le=65535)
+    cassandra_keyspace: NonEmpty = "chat"
+    # Both or neither (checked below): the cluster has password login (Secret chat-db); the local
+    # Cassandra from compose.yaml has none. SecretStr: never printed in logs or errors.
+    cassandra_username: str | None = None
+    cassandra_password: SecretStr | None = None
+    cassandra_timeout_seconds: PositiveFloat = 2.0  # per query: under the 10 s handler timeout
+    cassandra_failure_threshold: PositiveInt = 3  # failed calls in a row: the manager opens
+    cassandra_connect_retry_seconds: PositiveFloat = 2.0  # first connection, until it succeeds
+    cassandra_probe_interval_seconds: PositiveFloat = 10.0
+    cassandra_outage_probe_interval_seconds: PositiveFloat = 3.0  # while open
+
+    # ---- auth-service's internal API (ARCHITECTURE.md §5.4) ----
+    auth_internal_url: NonEmpty = "http://auth:8000"
+    # REQUIRED. The password chat-service sends in X-Internal-Token (Secret internal-api, key
+    # CHAT_SENDS). Without it every user check would fail with 401.
+    internal_api_token: SecretStr
+    auth_internal_timeout_seconds: PositiveFloat = 2.0
+
+    @property
+    def cassandra_host_list(self) -> list[str]:
+        return [host.strip() for host in self.cassandra_hosts.split(",") if host.strip()]
+
+    @model_validator(mode="after")
+    def _internal_api_token_not_empty(self) -> Settings:
+        if not self.internal_api_token.get_secret_value().strip():
+            raise ValueError("INTERNAL_API_TOKEN must not be empty")
+        return self
+
+    @model_validator(mode="after")
+    def _cassandra_settings(self) -> Settings:
+        if not self.cassandra_host_list:
+            raise ValueError("CASSANDRA_HOSTS must name at least one host")
+        if (self.cassandra_username is None) != (self.cassandra_password is None):
+            raise ValueError("set both CASSANDRA_USERNAME and CASSANDRA_PASSWORD, or neither")
+        return self
 
     @model_validator(mode="after")
     def _scan_before_revoked_keys_expire(self) -> Settings:

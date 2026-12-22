@@ -6,9 +6,13 @@ from typing import Any
 SUPPORTED_PROTOCOLS = frozenset({1})
 MIN_PROTOCOL = min(SUPPORTED_PROTOCOLS)
 
-# Frames the gateway handles itself; every other type goes to the chat handler.
+# Frames the gateway handles itself.
 AUTH = "auth"
 PING = "ping"
+# Requests forwarded to the chat handler (docs/GATEWAY.md R7.5). Any other type is not forwarded:
+# with a `ref` it gets error unknown_type, without one it is ignored. Adding a type here opens a
+# new chat operation to the app.
+CHAT_TYPES = frozenset({"send", "create_conversation"})
 
 
 class Close:
@@ -36,6 +40,7 @@ class Error:
     RATE_LIMITED = "rate_limited"
     FRAME_TOO_LARGE = "frame_too_large"
     BAD_FRAME = "bad_frame"
+    UNKNOWN_TYPE = "unknown_type"
 
 
 def error(code: str, answering: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -44,6 +49,12 @@ def error(code: str, answering: dict[str, Any] | None = None) -> dict[str, Any]:
     if answering is not None and "ref" in answering:
         frame["ref"] = answering["ref"]
     return frame
+
+
+def unknown_type(answering: dict[str, Any]) -> dict[str, Any]:
+    """The answer to a request (a frame with a `ref`) of a type nobody handles. It carries a
+    `message`, like every reply to a request (ARCHITECTURE.md §5.6)."""
+    return {**error(Error.UNKNOWN_TYPE, answering), "message": "unknown frame type"}
 
 
 SIGNED_OUT_FRAME: dict[str, Any] = {"type": "signed_out"}
