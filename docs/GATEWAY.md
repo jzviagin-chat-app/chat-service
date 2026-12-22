@@ -25,7 +25,8 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 |---|---|
 | `{"type":"auth","token":"<access token>","protocol":1}` | First frame (within 5 s), and again before the token expires (renewal) |
 | `{"type":"ping"}` | Answered with `{"type":"pong"}` |
-| anything else, e.g. `{"type":"send",...}` | Forwarded to chat (§3) |
+| `{"type":"send",...}`, `{"type":"create_conversation",...}` | Requests, forwarded to chat (R7, §3; docs/CHAT.md) |
+| any other type | With a `ref`: `error unknown_type`; without: ignored (R7.5) |
 
 ### Gateway → app
 | Frame | Meaning |
@@ -36,12 +37,13 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 | `{"type":"upgrade_required","min_protocol":1}` | Unsupported `protocol`; closes with 4005 |
 | `{"type":"resync"}` | Live pushes may have been missed (after a Redis outage): sync from the cursor |
 | `{"type":"pong"}` | Answer to `ping` |
-| `{"type":"error","error":"<code>"[,"ref":...]}` | See the codes below |
-| frames from chat | Whatever the chat module answers (§3) |
+| `{"type":"error","error":"<code>"[,"ref":...][,"message":...]}` | See the codes below |
+| frames from chat | Whatever the chat module answers (§3): `result` / `error` with the request's `ref` (docs/CHAT.md §1) |
 
-Error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
-`rate_limited`, `frame_too_large`, `bad_frame`. `ref` is added only to `unavailable` answers for a
-frame that had one.
+Gateway error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
+`rate_limited`, `frame_too_large`, `bad_frame`, `unknown_type`. `ref` is added only to `unavailable`
+and `unknown_type` answers for a frame that had one; `unknown_type` also carries a `message` (it is
+a reply to a request, ARCHITECTURE.md §5.6). The chat module's own codes are in docs/CHAT.md.
 
 ### Close codes
 | Code | Why | Frame sent before |
@@ -174,17 +176,26 @@ accepted, unless the local list knows the device.
    older `websockets` implementation; set so a switch can't allow 32 queued messages again).
 3. Binary frames, invalid JSON, a JSON value that isn't an object, or no string `type`:
    `error bad_frame`, frame dropped; the socket stays open.
-4. Checks run in this order: rate limit, size, JSON, then expiry, revoked, type.
+4. Checks run in this order: rate limit, size, JSON, then expiry, revoked, type (`auth`, `ping`, then
+   an unknown type, R7.5), then the token rules (`auth_required`, outage age, R3, R8).
 
 ### R7. Forwarding to chat
-1. Every frame except `auth` and `ping` that passes the checks is passed to the handler that `main.py`
+1. Every frame of a chat type (5.) that passes the checks is passed to the handler that `main.py`
    gave the gateway, as the envelope of §3. The handler returns a list of frames, sent back in order.
 2. One frame at a time per device: the next frame is not read until the handler answered.
 3. Handler timeout `HANDLER_TIMEOUT_SECONDS` (10), or the handler raises: `error unavailable` (+ `ref`).
    A raised error is logged with its type and the traceback's file:line locations only, never its
    message or variables (they could quote the frame).
    The socket stays open.
-4. `/healthz` answers 503 while the chat module reports unhealthy.
+4. Health: `/livez` (liveness) always answers 200; `/healthz` (startup, readiness) answers 503 while
+   the chat module reports unhealthy (docs/CHAT.md §3). The app answers nothing before startup is
+   done (R9.1).
+5. **Requests** (ARCHITECTURE.md §5.6): the gateway keeps the set of frame types it forwards to chat:
+   `send`, `create_conversation`. A frame of any other type (not `auth` or `ping`) is not forwarded:
+   with a `ref` it gets `{"type":"error","ref":…,"error":"unknown_type","message":"unknown frame type"}`,
+   without one it is ignored (no answer). Both are counted as refused (`unknown_type`). This check comes
+   before the token rules (an unknown type never needs a token: no `auth_required` for it). Adding a type
+   here is how a new chat operation is opened to the app.
 
 ### R8. Redis outage mode (decided 2026-12-16; refactored and marker rule changed 2026-12-18)
 Every Redis call goes through one `RedisManager` (`core/redis_manager.py`): generic infrastructure that
@@ -264,7 +275,7 @@ the manager opens** (and only then).
    the local revoked list answered), `gateway_revoked_cached` (gauge: entries in the local list),
    `gateway_revoked_scan_seconds` (histogram: duration of completed revoked scans),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
-   `auth_required`), `gateway_redis_outage` (0/1: outage mode, R8),
+   `auth_required`, `unknown_type`), `gateway_redis_outage` (0/1: outage mode, R8),
    `gateway_breaker_openings_total{trigger}` (outage mode starts, by the RedisManager's reason:
    `connection`, `failures`, `probe_lost`; only the first of an outage counts),
    `gateway_jwks_fetches_total{outcome}` (`ok`,
@@ -289,10 +300,10 @@ The gateway calls the handler with one dict per forwarded frame and awaits a lis
 - `traceparent` is present when known (the frame's span, or the app's own when tracing is off).
 - The answer is a list of frames (dicts) to send to this socket, in order; `[]` = nothing to send.
 
-The chat module also exposes `healthy() -> bool` (used by `/healthz`).
+- `frame.type` is one of the chat types of R7.5.
 
-**Chat stub (until step 5):** a `send` frame gets `{"type":"error","error":"unavailable","ref":<ref>}`;
-every other type gets `[]`. `healthy()` is always true.
+The chat module also exposes `healthy() -> bool` (used by `/healthz`). What it answers:
+docs/CHAT.md (until step 5, `send` gets `error unavailable`).
 
 ## 4. Redis (db 2, shared with auth-service)
 
@@ -311,7 +322,7 @@ Channel messages:
   Internal: no other service sends it.
 
 ## 5. Out of scope for now
-- `deliver` messages and the sync protocol (step 5), the real chat module.
+- `deliver` messages and the sync protocol (step 7), messages (steps 5–6).
 - Presence and typing events.
 
 ## 6. Keepalive (decided 2026-12-16)
