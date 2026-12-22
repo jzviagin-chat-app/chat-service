@@ -17,36 +17,57 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   sign-outs, renewal/expiry, limits, outage mode, forwarding one frame at a time to the chat handler.
   Requirements and the written schema (frames, close codes, envelope, Redis messages): `docs/GATEWAY.md`.
   Keep it in step with the code.
-- `chat/` is a stub (`send` → `unavailable`). Next: messaging (PLAN.md §4, data model §5.1,
-  `docs/CASSANDRA.md` in chat-infra), contracts in ARCHITECTURE.md section 5.
+- **Chat module** (`chat/`, phase 9 step 4): `create_conversation` (computed 1:1 `conv_id`, auth's user
+  check, `conversation_seq` / `conversation_members` / `user_conversations` in Cassandra); `send` still
+  → `unavailable`. All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
+  `docs/CHAT.md`; keep it in step with the code. Next: step 5, `send` (PLAN.md §4, §5.1,
+  `docs/CASSANDRA.md` in chat-infra; contracts in ARCHITECTURE.md §5.6).
+- Health: `/livez` always 200 (liveness); `/healthz` 503 until startup (Redis) and the first Cassandra
+  connection are done (startup, readiness).
 - `gateway/` and `chat/` never import each other; only `main.py` wires them.
 - Deployed as `k8s/chat.yaml` in chat-infra (2 pods on workers). Needs env `SHARED_REDIS_URL`
-  (`redis://redis:6379/2`); `JWKS_URL` defaults to the in-cluster auth Service. Metrics on port 9100
+  (`redis://redis:6379/2`) and `INTERNAL_API_TOKEN` (Secret `internal-api`, key `CHAT_SENDS`), plus
+  `CASSANDRA_USERNAME` / `CASSANDRA_PASSWORD` (Secret `chat-db`); `JWKS_URL`, `AUTH_INTERNAL_URL` and
+  `CASSANDRA_HOSTS` default to the in-cluster Services. Metrics on port 9100
   (`METRICS_PORT`), never on 8000: the ingress routes `/` to 8000, so everything there is public.
 - Before every commit run: `uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest`
-  (the gateway tests need Redis: `docker compose up -d` and `TEST_REDIS_URL`, see README).
+  (the gateway tests need Redis, the Cassandra tests Cassandra: `docker compose up -d`, `TEST_REDIS_URL`
+  and `TEST_CASSANDRA_HOSTS=127.0.0.1`, see README).
 
 ## E2E
-No automated e2e suite yet; e2e = the running gateway over a real WebSocket with real tokens from a local
+No automated e2e suite yet; e2e = the running service over a real WebSocket with real tokens from a local
 auth-service (Mac). Both services must use ONE Redis (sign-out pushes go through it): use this repo's.
+auth-service's `INTERNAL_API_TOKENS` must contain chat's `INTERNAL_API_TOKEN` (the user check).
 ```bash
-# Mac, terminal 1: Redis (this repo) + Postgres (auth-service), then auth-service on 8001
-cd "$(git rev-parse --show-toplevel)" && docker compose up -d              # Redis :6379
+# Mac, terminal 1: Redis + Cassandra (this repo) + Postgres (auth-service), then auth-service on 8001
+cd "$(git rev-parse --show-toplevel)" && docker compose up -d   # Redis :6379, Cassandra :9042 (~1 min to "healthy")
+docker compose exec cassandra cqlsh -e "CREATE KEYSPACE IF NOT EXISTS chat WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1}"
+docker compose exec cassandra cqlsh -k chat -f /schema/schema.cql   # tests/cql/schema.cql
 cd ../auth-service && docker compose up -d postgres && uv run alembic upgrade head   # NOT its redis
-uv run uvicorn auth_service.main:app --port 8001 > /tmp/auth-e2e.log 2>&1 &
-# Mac, terminal 2: the gateway on 8002, metrics on 9102 (same uvicorn options as the container)
+uv run uvicorn auth_service.main:app --port 8001 > /tmp/auth-e2e.log 2>&1 &   # its .env: INTERNAL_API_TOKENS
+# Mac, terminal 2: chat-service on 8002, metrics on 9102 (same uvicorn options as the container)
 cd "$(git rev-parse --show-toplevel)" && uv sync
 ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRICS_PORT=9102 \
   JWKS_URL=http://localhost:8001/auth/.well-known/jwks.json \
+  CASSANDRA_HOSTS=127.0.0.1 AUTH_INTERNAL_URL=http://localhost:8001 INTERNAL_API_TOKEN=dev-only-internal-token \
   uv run python -m chat_service.server --host 127.0.0.1 --port 8002
 ```
+(`dev-only-internal-token` is in auth-service's `.env.example` `INTERNAL_API_TOKENS`; change both together.)
 - **Tokens:** auth's `otp/request` → code from `grep '"fake sms' /tmp/auth-e2e.log` → `otp/verify`
   (→ `register`), a new `+97250999XXXX` per run (`docker compose exec redis redis-cli -n 0 flushdb` resets
   auth's limits).
 - **Client:** any WebSocket client (`uv run --with websockets python …`, or
   `npx wscat -c ws://localhost:8002/ws`); first frame `{"type":"auth","token":"…","protocol":1}`.
   Redis: `docker compose exec redis redis-cli -n 2`.
-- **Checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
+- **Chat checks:** `/healthz` 503 until Cassandra connected, `/livez` 200; `create_conversation` with a
+  second registered user → `result {conv_id}` (= the formula, `tests/test_conversation_id.py`), rows in
+  `docker compose exec cassandra cqlsh -k chat -e "SELECT * FROM conversation_members"` (also
+  `conversation_seq`: `last_seq` 0, `first_bucket` = this month; `user_conversations`); a repeat → same id,
+  no change (`last_seq` kept); self-chat → one member row; unknown / blocked user → `unknown_user`; bad
+  `user_id` → `invalid_request`; auth down or wrong `INTERNAL_API_TOKEN` → `unavailable`;
+  `docker compose stop cassandra` → `unavailable` (manager opens), `start` → works again (probe, ≤10 s);
+  unknown type with `ref` → `unknown_type`, without → nothing.
+- **Gateway checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
   revoked → 4004; `PUBLISH gateway:e2e-gw '{"type":"close_device","device_id":"…"}'` → 4004; renewal after
   `token/refresh`; ping/pong, `send` → `unavailable`+ref; flood → `rate_limited` ×10, 4007; a message above
   64 KiB + 1 KiB → 1009; second socket → 4006 (a second gateway on 8003 with another POD_NAME/METRICS_PORT
