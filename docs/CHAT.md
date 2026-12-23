@@ -3,7 +3,8 @@
 The chat module (`src/chat_service/chat/`) owns conversations and, later, messages (PLAN.md §4, §5.1 and
 ARCHITECTURE.md §5.6 in chat-infra). It gets the frames the gateway forwards, as the envelope of
 docs/GATEWAY.md §3 (`user_id` and `device_id` already verified by the gateway), and answers with frames.
-It never imports `chat_service.gateway`; it has no sockets and no token checks.
+It never imports `chat_service.gateway`; it has no sockets and no token checks. To the gateway it is a
+"chat backend" (docs/GATEWAY.md §3): `async handle(envelope)` and `available()`; `main.py` plugs it in.
 
 Its data is in Cassandra (keyspace `chat`, tables in chat-infra `manual/cassandra-schema.yaml`), reached
 only through the generic `CassandraManager` (`core/cassandra_manager.py`, C1 below). Other users are
@@ -55,9 +56,10 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 ### R2. Validation
 1. `user_id` missing (or not a string): `{"type":"error","ref":…,"error":"invalid_request",
    "field":"user_id","message":"user_id is missing"}`.
-2. `user_id` not a UUID: the same with `"message":"user_id is not a UUID"`. Any form Python's `uuid.UUID`
-   accepts for a string counts as a UUID (upper case, braces, `urn:uuid:`); the id is always used in its
-   canonical form.
+2. `user_id` not a UUID in the canonical form: the same with `"message":"user_id must be a UUID in
+   lowercase 8-4-4-4-12 form, e.g. 0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f"`. Only the canonical form is
+   accepted: 32 lowercase hex digits in groups of 8-4-4-4-12 with hyphens (decided 2026-12-23). Upper
+   case, no hyphens, braces or `urn:uuid:` are refused, so every id has exactly one spelling.
 3. Validation runs first: an invalid request touches neither Cassandra nor auth-service.
 
 ### R3. Flow
@@ -68,12 +70,13 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 3. Otherwise, if the other user is not the caller, check them with auth-service:
    `GET {AUTH_INTERNAL_URL}/internal/users/{user_id}` with header `X-Internal-Token: INTERNAL_API_TOKEN`,
    timeout `AUTH_INTERNAL_TIMEOUT_SECONDS` (2).
-   - `404` with `{"error":"unknown_user"}`, or `200` with `"status":"blocked"`: `error unknown_user`
-     (a blocked user is answered like an unknown one: the caller learns nothing more).
    - `200` with `"status":"active"`: go on.
-   - Anything else (`401`, `429`, `5xx`, a `404` without that error, a `200` with another status or a
-     body that isn't the expected JSON, a timeout, a network error): `error unavailable`. No retry: the
-     app retries.
+   - `404` with `{"error":"unknown_user"}`, or `200` with any other status (`blocked`, a future
+     `deleted`, …): `error unknown_user` (answered alike: the caller learns nothing more; decided
+     2026-12-23).
+   - Anything else (`401`, `429`, `5xx`, a `404` without that error, a `200` whose body isn't a JSON
+     object with a string `status`, a timeout, a network error): `error unavailable`. No retry: the app
+     retries.
 
    A chat with yourself skips the check (the caller's token was just verified).
 4. `INSERT INTO conversation_seq (conv_id, last_seq, first_bucket) VALUES (?, 0, ?) IF NOT EXISTS`, with
@@ -96,19 +99,21 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 2. Metrics (port 9100, fixed label values only):
    - `chat_requests_total{type,outcome}`: `type` = `create_conversation` or `send`; `outcome` = `ok`,
      `invalid_request`, `unknown_user`, `unavailable`;
-   - `chat_user_checks_total{outcome}`: auth-service user checks: `active`, `blocked`, `unknown`, `error`;
+   - `chat_user_checks_total{outcome}`: auth-service user checks: `active`, `blocked`, `other` (another
+     status), `unknown`, `error`;
    - `chat_cassandra_unavailable` (0/1): the Cassandra manager is open or not connected yet.
 3. Traces: the request runs inside the gateway's span for the frame; the user check is a child span
    `auth.user_check`, each Cassandra query a child span `cassandra.execute` / `cassandra.batch` (the CQL
    text holds only `?` placeholders, never values).
 
-## 3. Health
-1. `healthy()` (used by `/healthz`) is true once the first Cassandra connection has succeeded, and stays
-   true afterwards even when Cassandra goes down (requests then get `unavailable`; taking the pod out of
-   the Service wouldn't help: every pod uses the same Cassandra, and the sockets would move for nothing).
-2. `GET /livez` (liveness) is always 200: nothing the chat module or Redis does can restart the pod.
-3. `GET /healthz` (startup and readiness) is 503 until startup is done (Redis and the first revoked scan,
-   docs/GATEWAY.md R9.1: the app answers nothing before that) and `healthy()` is true.
+## 3. Availability and health (decided 2026-12-23)
+1. `available()` is true while the Cassandra manager is connected and not open (C1): before the first
+   connection and during an outage it is false. A plain read, called often by the gateway.
+2. What the gateway does with it (docs/GATEWAY.md R7.6): `/healthz` (readiness) is 503 whenever chat is
+   unavailable; after 10 s unavailable in a row every socket is closed with 1013 and new ones are
+   refused until it is available again. A shorter blip only gives `unavailable` replies.
+3. `GET /livez` (liveness and startup) is always 200 once the app has started: nothing the chat module,
+   Redis or Cassandra does restarts the pod.
 
 ---
 
@@ -123,9 +128,11 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    of it: a task connects (`CASSANDRA_HOSTS`, `CASSANDRA_PORT`, keyspace `CASSANDRA_KEYSPACE`, user
    `CASSANDRA_USERNAME` / `CASSANDRA_PASSWORD` when set) and retries every
    `CASSANDRA_CONNECT_RETRY_SECONDS` (2) until it succeeds (new pods are blocked by the NetworkPolicy for
-   a few seconds; Cassandra may be starting). Each failed attempt is logged (error type only) and its
-   driver objects are shut down. `connected` tells whether the first connection succeeded (used for
-   health, §3). Until then every call raises `CassandraUnavailable` at once.
+   a few seconds; Cassandra may be starting). Each failed attempt's driver objects are shut down. Logged:
+   one `waiting for cassandra` line at the first failure (its error type), then one
+   `cassandra: connected` line with `seconds` and `attempts` (no line per attempt). `connected` tells
+   whether the first connection succeeded; `available` = connected and not open. Until then every call
+   raises `CassandraUnavailable` at once.
 2. **Calls.** `execute(cql, params)` runs one statement and returns its rows as dicts (an LWT's row has
    `[applied]`); `execute_batch([(cql, params), …])` runs one LOGGED batch. Statements are prepared once
    per process (on first use) and reused. Consistency `LOCAL_QUORUM`, serial consistency `LOCAL_SERIAL`,
@@ -136,8 +143,12 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
      `CassandraCallFailed`); a success resets the count;
    - `probe_failed`: a probe failed.
 4. **The probe:** `SELECT release_version FROM system.local` every `CASSANDRA_PROBE_INTERVAL_SECONDS`
-   (10), every `CASSANDRA_OUTAGE_PROBE_INTERVAL_SECONDS` (3) while open, starting after the first
+   (10), every `CASSANDRA_OUTAGE_PROBE_INTERVAL_SECONDS` (1) while open, starting after the first
    connection. A probe that succeeds while open closes it (`recovered`); only the probe closes it.
+   **Recovery time:** the driver retries a node it saw go down every 1–2 s (a random delay per attempt,
+   so pods don't retry in step; never gives up), and the probe runs every 1 s while open: once
+   Cassandra accepts connections again, calls work within about 3 s. (Cassandra itself takes ~1 min
+   to start.)
 5. **Listeners** (`on_state_changed(listener)`, `listener(open, reason)`) are plain functions, called on
    every change; one that raises is logged (type and location only) and skipped.
 6. **Never blocks the event loop.** The driver does its I/O on its own thread (the libev reactor, which
@@ -146,3 +157,12 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    `asyncio.to_thread`. Its loops never die: an unexpected error is logged (type and location), then a
    1 s pause, then it goes on.
 7. **Shutdown:** the loops stop, then the cluster is shut down (in a thread).
+8. **The driver's own logs are kept, without floods** (decided 2026-12-23). During an outage the driver
+   logs the same failure every second or two. A generic filter (`core/log_dedup.py`, `RepeatFilter`),
+   installed by the manager on the `cassandra` loggers:
+   - the first record of a message (same logger + same message template) passes, with its traceback;
+   - repeats are dropped for 5 min (from the last one that passed);
+   - after that the next one passes with ` (repeated N times)` added (N = the dropped ones);
+   - different messages are never suppressed by each other;
+   - it is reset when the manager closes (Cassandra back), so the next outage starts fresh.
+   The manager's own `cassandra: open` / `cassandra: closed` lines are not filtered.
