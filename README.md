@@ -27,10 +27,11 @@ Checks: ruff (lint + format, like eslint + prettier), mypy strict (like `tsc --s
 src/chat_service/
   main.py          app factory and lifespan; the only place that knows both gateway/ and chat/
   config.py        settings from env vars (every gateway timer and limit is one)
-  api/             HTTP routes: health.py (/livez, /healthz)
+  api/             HTTP routes: health.py (/livez liveness + startup, /healthz readiness)
   core/            plumbing: logging.py (JSON lines), tracing.py, metrics.py (+ the server on 9100),
                    redis_manager.py (every Redis call: open/closed state, pub/sub, probe),
-                   cassandra_manager.py (every Cassandra call: background connect, open/closed, probe)
+                   cassandra_manager.py (every Cassandra call: background connect, open/closed, probe),
+                   log_dedup.py (de-duplicates a library's repeated log lines)
   gateway/         the socket layer (docs/GATEWAY.md)
     routes.py        WebSocket /ws
     hub.py           all sockets of the pod, heartbeat + revoked sweeps, holder channel, outage mode
@@ -39,7 +40,8 @@ src/chat_service/
     registry.py      Redis: conn:<device>, revoked:device:<device> (checks, sweep, scan)
     revoked_list.py  the pod's local list of signed-out devices
     rate_limit.py    token bucket
-    protocol.py      frame types, error and close codes
+    protocol.py      frame types, error codes and messages, close codes
+    backend.py       the chat backend interface (handle, available): the only way to chat
   chat/            the chat module (docs/CHAT.md)
     module.py        the handler given to the gateway: requests -> result / error
     conversation_id.py  the 1:1 conversation id (permanent formula)
@@ -68,7 +70,8 @@ uv sync                                    # creates .venv with exactly what uv.
 cp .env.example .env                       # SHARED_REDIS_URL, CASSANDRA_HOSTS, INTERNAL_API_TOKEN, ... for local use
 uv run python -m chat_service.server --host 127.0.0.1 --port 8002
 ```
-`/healthz` answers 503 until the first Cassandra connection worked (`/livez` always 200). Look at the
+`/healthz` (readiness) answers 503 while Cassandra isn't available; `/livez` (liveness, startup) always
+200. Chat unavailable for 10 s closes every socket with 1013 (docs/GATEWAY.md R7.6). Look at the
 rows: `docker compose exec cassandra cqlsh -k chat -e "SELECT * FROM conversation_members"`.
 Port 8002 so it can run next to auth-service. `chat_service.server` starts uvicorn with the same options
 as the container (WebSocket size limits, proxy headers); plain `uvicorn chat_service.main:app --reload`
@@ -125,6 +128,7 @@ All from env vars (a local `.env` file in development); see `src/chat_service/co
 | `AUTH_INTERNAL_URL` | `http://auth:8000` | auth-service's internal API (the user check) |
 | `INTERNAL_API_TOKEN` | required | the password sent in `X-Internal-Token`; in the cluster Secret `internal-api`, key `CHAT_SENDS` |
 | `AUTH_INTERNAL_TIMEOUT_SECONDS` | `2` | per call to the internal API |
+| `CHAT_UNAVAILABLE_GRACE_SECONDS` | `10` | chat unavailable this long: sockets closed with 1013, new ones refused (`CHAT_CHECK_INTERVAL_SECONDS` 1) |
 
 ## How deploys work
 
