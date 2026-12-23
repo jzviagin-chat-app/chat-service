@@ -12,8 +12,11 @@ It owns:
                      call raises CassandraUnavailable at once, without touching Cassandra. It opens
                      after CASSANDRA_FAILURE_THRESHOLD (3) failed calls in a row, or a failed probe;
                      only a successful probe closes it again.
-  the probe          SELECT release_version FROM system.local every 10 s (3 s while open).
+  the probe          SELECT release_version FROM system.local every 10 s (1 s while open).
   prepared statements  prepared once per process, on first use.
+  the driver's logs  kept, but de-duplicated (core/log_dedup.py): the first of a message passes,
+                     repeats are dropped for 5 min, then one passes with the count. Reset when it
+                     closes, so the next outage starts fresh.
 
 How the driver meets asyncio (≈ wrapping a callback API in a Promise in Node): the driver does its
 network I/O on its own thread (the libev reactor; the driver's wheels include libev). A query
@@ -27,8 +30,9 @@ isn't used.
 import asyncio
 import contextlib
 import logging
+import random
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Protocol
 
 from cassandra import ConsistencyLevel, ProtocolVersion
@@ -37,15 +41,21 @@ from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
 from cassandra.io.libevreactor import LibevConnection
 from cassandra.policies import (
     DCAwareRoundRobinPolicy,
-    ExponentialReconnectionPolicy,
+    ReconnectionPolicy,
     TokenAwarePolicy,
 )
 from cassandra.query import BatchStatement, BatchType, dict_factory
 from opentelemetry import trace
 
+from chat_service.core.log_dedup import RepeatFilter
 from chat_service.core.logging import exception_summary
 
 log = logging.getLogger(__name__)
+
+DRIVER_LOGGER = "cassandra"  # cassandra-driver logs on "cassandra" and "cassandra.<module>"
+# A node the driver saw go down is retried after a random 1-2 s, forever (docs/CHAT.md C1.4).
+RECONNECT_MIN_SECONDS = 1.0
+RECONNECT_MAX_SECONDS = 2.0
 
 StateListener = Callable[[bool, str], None]  # (open, reason)
 
@@ -118,8 +128,9 @@ class CassandraManager:
         self._prepared: dict[str, Any] = {}
         self._state_listeners: list[StateListener] = []
         self._stopping = asyncio.Event()
-        self._opened = asyncio.Event()  # wakes the probe loop up to switch to 3 s
+        self._opened = asyncio.Event()  # wakes the probe loop up to switch to the outage interval
         self._tasks: list[asyncio.Task[None]] = []
+        self.driver_log_filter = RepeatFilter()
 
     # ---- state (plain reads) ----
 
@@ -148,6 +159,7 @@ class CassandraManager:
 
     def start(self) -> None:
         """Start connecting in the background; returns at once."""
+        self.driver_log_filter.install(DRIVER_LOGGER)
         self._tasks.append(asyncio.create_task(self._connect_loop()))
 
     async def stop(self) -> None:
@@ -160,17 +172,27 @@ class CassandraManager:
         connection, self._connection = self._connection, None
         if connection is not None:
             await asyncio.to_thread(connection.shutdown)
+        self.driver_log_filter.uninstall()
 
     async def _connect_loop(self) -> None:
+        """Until the first connection works. One log line at the first failure, one at the
+        success (no line per attempt)."""
+        started = time.monotonic()
+        attempts = 0
         while not self._stopping.is_set():
+            attempts += 1
             try:
                 connection = await asyncio.to_thread(self._connect)
             except Exception as e:
-                log.warning("waiting for cassandra", extra={"error": type(e).__name__})
+                if attempts == 1:
+                    log.warning("waiting for cassandra", extra={"error": type(e).__name__})
                 await self._sleep(self._connect_retry)
                 continue
             self._connection = connection
-            log.info("cassandra: connected")
+            log.info(
+                "cassandra: connected",
+                extra={"seconds": round(time.monotonic() - started, 1), "attempts": attempts},
+            )
             self._tasks.append(asyncio.create_task(self._probe_loop()))
             return
 
@@ -288,6 +310,7 @@ class CassandraManager:
         self._open = False
         self._failures_in_a_row = 0
         self._opened.clear()
+        self.driver_log_filter.reset()  # the next outage's driver logs start fresh
         log.info("cassandra: closed")
         self._notify_state(False, "recovered")
 
@@ -301,7 +324,7 @@ class CassandraManager:
     # ---- the probe ----
 
     async def _probe_loop(self) -> None:
-        """Every 10 s; every 3 s while open (switching at once when it opens)."""
+        """Every 10 s; every 1 s while open (switching at once when it opens)."""
         while not self._stopping.is_set():
             if self._open:
                 await self._sleep(self._outage_interval)
@@ -371,9 +394,11 @@ def connect_driver(
         execution_profiles={EXEC_PROFILE_DEFAULT: profile},
         connection_class=LibevConnection,
         protocol_version=ProtocolVersion.V5,  # Cassandra 5.0's; saves two downgrade round trips
-        # A node that went down is retried after 1 s, 2 s, 4 s ... at most every 10 s (the
-        # driver's default goes up to 10 min: one node back after a restart would stay unused).
-        reconnection_policy=ExponentialReconnectionPolicy(base_delay=1.0, max_delay=10.0),
+        # A node that went down is retried every 1-2 s, forever (the driver's default waits up to
+        # 10 min between tries, and its built-in policies give up after 64 tries).
+        reconnection_policy=JitteredReconnectionPolicy(
+            RECONNECT_MIN_SECONDS, RECONNECT_MAX_SECONDS
+        ),
     )
     try:
         session = cluster.connect(keyspace)
@@ -381,6 +406,21 @@ def connect_driver(
         cluster.shutdown()  # a failed attempt must not leave the driver's threads behind
         raise
     return _DriverConnection(cluster, session)
+
+
+class JitteredReconnectionPolicy(ReconnectionPolicy):  # type: ignore[misc]
+    """The driver asks this for the delays between its tries to reach a node that went down: a
+    random delay between `low` and `high` seconds each time, so pods don't all retry in step;
+    never gives up. (The driver's ExponentialReconnectionPolicy has no jitter once at its
+    maximum.)"""
+
+    def __init__(self, low: float, high: float) -> None:
+        self.low = low
+        self.high = high
+
+    def new_schedule(self) -> Iterator[float]:
+        while True:
+            yield random.uniform(self.low, self.high)  # noqa: S311 (timing, not security)
 
 
 class _DriverConnection:

@@ -4,6 +4,7 @@ another thread, like the real driver's; the last tests use a real Cassandra (TES
 """
 
 import asyncio
+import logging
 import threading
 import time
 import uuid
@@ -336,3 +337,59 @@ async def test_a_slow_prepare_times_out(connection: FakeConnection) -> None:
     with pytest.raises(CassandraCallFailed):
         await manager.execute("SELECT 1")
     await manager.stop()
+
+
+# ---- logs (C1.1, C1.8) ----
+
+
+async def test_startup_logs_once_on_failure_and_once_on_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    attempts = 0
+    connection = FakeConnection()
+
+    def connect() -> FakeConnection:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 4:
+            raise ConnectionRefusedError("not yet")
+        return connection
+
+    caplog.set_level(logging.INFO, logger="chat_service.core.cassandra_manager")
+    manager = make_manager(connect)
+    manager.start()
+    await eventually(lambda: _true(manager.connected))
+    await manager.stop()
+    lines = [r for r in caplog.records if r.name == "chat_service.core.cassandra_manager"]
+    assert [r.getMessage() for r in lines] == ["waiting for cassandra", "cassandra: connected"]
+    assert lines[0].__dict__["error"] == "ConnectionRefusedError"
+    assert lines[1].__dict__["attempts"] == 4
+    assert isinstance(lines[1].__dict__["seconds"], float)
+
+
+async def test_the_driver_logs_are_de_duplicated_and_reset_on_recovery(
+    connection: FakeConnection, caplog: pytest.LogCaptureFixture
+) -> None:
+    driver = logging.getLogger("cassandra.cluster")
+    manager = await started(connection)
+    caplog.set_level(logging.WARNING, logger="cassandra")
+    for _ in range(5):
+        driver.warning("Error attempting to reconnect to %s", "10.0.0.1")
+    assert len([r for r in caplog.records if r.name == "cassandra.cluster"]) == 1
+    connection.probe_error = RuntimeError("down")
+    await manager.probe_round()  # open
+    connection.probe_error = None
+    await manager.probe_round()  # closed: the filter starts fresh
+    driver.warning("Error attempting to reconnect to %s", "10.0.0.1")
+    assert len([r for r in caplog.records if r.name == "cassandra.cluster"]) == 2
+    await manager.stop()
+    assert manager.driver_log_filter not in driver.filters  # uninstalled
+
+
+def test_the_reconnection_policy_retries_every_1_to_2_s_forever() -> None:
+    from chat_service.core.cassandra_manager import JitteredReconnectionPolicy
+
+    schedule = JitteredReconnectionPolicy(1.0, 2.0).new_schedule()
+    delays = [next(schedule) for _ in range(1000)]  # never runs out
+    assert all(1.0 <= d <= 2.0 for d in delays)
+    assert len(set(delays)) > 1  # random, so pods don't retry in step
