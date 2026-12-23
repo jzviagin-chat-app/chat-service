@@ -23,6 +23,7 @@ from tests.conftest import (
     enter_outage,
     eventually,
     frames_until_closed,
+    gateway_error,
     needs_redis,
     recover,
     recv,
@@ -178,7 +179,7 @@ async def test_the_outage_rule_while_on(
     assert (reply["type"], reply["error"], reply["ref"]) == ("error", "unavailable", 1)
     await send(old.ws, {"type": "send", "ref": 2})  # iat too old: renew first
     frames, code = await frames_until_closed(old.ws)
-    assert frames == [{"type": "auth_required"}, {"type": "error", "error": "token_expired"}]
+    assert frames == [{"type": "auth_required"}, gateway_error("token_expired")]
     assert code == 4003
 
 
@@ -195,7 +196,7 @@ async def test_a_renewal_with_a_token_too_old_for_the_outage_is_not_accepted(
     await send(device.ws, auth_frame(old_token))  # the same old token again
     assert await recv(device.ws) == {"type": "auth_required"}  # not auth_ok
     frames, code = await frames_until_closed(device.ws)  # the grace timer still runs
-    assert frames == [{"type": "error", "error": "token_expired"}]
+    assert frames == [gateway_error("token_expired")]
     assert code == 4003
 
 

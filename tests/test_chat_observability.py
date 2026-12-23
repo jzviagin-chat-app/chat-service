@@ -49,7 +49,7 @@ def counter(name: str, **labels: str) -> float:
 
 async def test_requests_are_counted_by_type_and_outcome() -> None:
     store, users = FakeStore(), FakeUsers()
-    chat = ChatModule(store, users, connected=lambda: True)
+    chat = ChatModule(store, users, available=lambda: True)
 
     async def ask(frame: dict[str, object]) -> None:
         await chat.handle({"user_id": str(CALLER), "device_id": "d", "frame": frame})

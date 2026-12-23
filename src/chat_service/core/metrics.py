@@ -57,6 +57,14 @@ REVOKED_SCAN_SECONDS = Histogram(
     "Duration of the completed SCANs of revoked:device:* keys",
     buckets=(0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30),
 )
+CHAT_DOWN = Gauge(
+    "gateway_chat_down", "1 while chat is down: sockets closed and refused (docs/GATEWAY.md R7.6)"
+)
+CHAT_DOWNS = Counter(
+    "gateway_chat_downs_total",
+    "Times chat went down (unavailable for CHAT_UNAVAILABLE_GRACE_SECONDS); the sockets closed "
+    'then are counted in gateway_closes_total{code="1013"}',
+)
 JWKS_FETCHES = Counter(
     "gateway_jwks_fetches_total",
     "Fetches of auth-service's JWKS, by outcome (ok, error)",
@@ -103,7 +111,7 @@ CHAT_REQUESTS = Counter(
 )
 CHAT_USER_CHECKS = Counter(
     "chat_user_checks_total",
-    "auth-service user checks, by outcome (active, blocked, unknown, error)",
+    "auth-service user checks, by outcome (active, blocked, other, unknown, error)",
     ["outcome"],
 )
 CHAT_CASSANDRA_UNAVAILABLE = Gauge(

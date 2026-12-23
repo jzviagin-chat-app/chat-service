@@ -68,7 +68,7 @@ def users() -> FakeUsers:
 
 @pytest.fixture
 def chat(store: FakeStore, users: FakeUsers) -> ChatModule:
-    return ChatModule(store, users, connected=lambda: True, now=lambda: NOW)
+    return ChatModule(store, users, available=lambda: True, now=lambda: NOW)
 
 
 async def ask(chat: ChatModule, frame: dict[str, Any], caller: uuid.UUID = CALLER) -> Any:
@@ -136,11 +136,6 @@ async def test_a_chat_with_yourself(chat: ChatModule, store: FakeStore, users: F
     assert store.calls == ["members"]
 
 
-async def test_an_upper_case_id_is_the_same_user(chat: ChatModule) -> None:
-    reply = await ask(chat, create(str(OTHER).upper()))
-    assert reply["conv_id"] == str(CONV)
-
-
 async def test_no_ref_no_ref_in_the_answer(chat: ChatModule) -> None:
     frame = create()
     del frame["ref"]
@@ -163,7 +158,21 @@ async def test_user_id_missing(chat: ChatModule, store: FakeStore, missing: Any)
     assert store.calls == []
 
 
-@pytest.mark.parametrize("bad", ["", "nope", "0193f0a2-1111-7222-9333", str(OTHER) + "0"])
+NOT_CANONICAL = [
+    "",
+    "nope",
+    "0193f0a2-1111-7222-9333",
+    str(OTHER) + "0",
+    str(OTHER).upper(),  # upper case
+    str(OTHER).replace("-", ""),  # no hyphens
+    "{" + str(OTHER) + "}",  # braces
+    "urn:uuid:" + str(OTHER),
+    " " + str(OTHER),
+    str(OTHER) + "\n",
+]
+
+
+@pytest.mark.parametrize("bad", NOT_CANONICAL)
 async def test_user_id_not_a_uuid(
     chat: ChatModule, store: FakeStore, users: FakeUsers, bad: str
 ) -> None:
@@ -172,7 +181,8 @@ async def test_user_id_not_a_uuid(
         "ref": "r1",
         "error": "invalid_request",
         "field": "user_id",
-        "message": "user_id is not a UUID",
+        "message": "user_id must be a UUID in lowercase 8-4-4-4-12 form, "
+        "e.g. 0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f",
     }
     assert store.calls == [] and users.asked == []
 
@@ -190,6 +200,14 @@ async def test_a_blocked_user_is_answered_like_an_unknown_one(
     chat: ChatModule, store: FakeStore, users: FakeUsers
 ) -> None:
     users.statuses[OTHER] = UserStatus.BLOCKED
+    assert await ask(chat, create()) == UNKNOWN_USER
+    assert store.created == []
+
+
+async def test_any_other_status_is_answered_like_an_unknown_user(
+    chat: ChatModule, store: FakeStore, users: FakeUsers
+) -> None:
+    users.statuses[OTHER] = UserStatus.OTHER  # e.g. a future "deleted"
     assert await ask(chat, create()) == UNKNOWN_USER
     assert store.created == []
 
@@ -246,9 +264,9 @@ async def test_other_types_get_no_answer(chat: ChatModule) -> None:
     assert await chat.handle(envelope) == []
 
 
-def test_healthy_follows_the_first_connection(store: FakeStore, users: FakeUsers) -> None:
-    connected = False
-    chat = ChatModule(store, users, connected=lambda: connected)
-    assert not chat.healthy()
-    connected = True
-    assert chat.healthy()
+def test_available_follows_cassandra(store: FakeStore, users: FakeUsers) -> None:
+    up = False
+    chat = ChatModule(store, users, available=lambda: up)
+    assert not chat.available()
+    up = True
+    assert chat.available()

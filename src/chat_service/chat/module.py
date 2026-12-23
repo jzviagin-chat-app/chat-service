@@ -1,11 +1,13 @@
 """The chat module's entry point: the handler main.py gives the gateway (docs/CHAT.md).
 
+As the gateway's chat backend (docs/GATEWAY.md §3) it has `handle` and `available`.
 `handle(envelope)` gets one forwarded frame (docs/GATEWAY.md §3: the verified `user_id` and
 `device_id`, and the app's `frame`) and returns the frames to send back: a `result` or an `error`
 with the request's `ref` (ARCHITECTURE.md §5.6).
 """
 
 import logging
+import re
 import uuid
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
@@ -20,6 +22,12 @@ log = logging.getLogger(__name__)
 
 CREATE_CONVERSATION = "create_conversation"
 SEND = "send"
+
+# The only accepted spelling of an id (docs/CHAT.md R2.2): lowercase, 8-4-4-4-12, with hyphens.
+_CANONICAL_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+NOT_A_UUID = (
+    "user_id must be a UUID in lowercase 8-4-4-4-12 form, e.g. 0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f"
+)
 
 
 class Store(Protocol):
@@ -51,17 +59,18 @@ class ChatModule:
         store: Store,
         users: Users,
         *,
-        connected: Callable[[], bool],
+        available: Callable[[], bool],
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._store = store
         self._users = users
-        self._connected = connected
+        self._available = available
         self._now = now
 
-    def healthy(self) -> bool:
-        """True once the first Cassandra connection succeeded (docs/CHAT.md §3)."""
-        return self._connected()
+    def available(self) -> bool:
+        """Can requests be served right now: Cassandra connected and not open (docs/CHAT.md §3).
+        Part of the chat backend interface the gateway uses (docs/GATEWAY.md §3)."""
+        return self._available()
 
     async def handle(self, envelope: dict[str, Any]) -> list[dict[str, Any]]:
         frame: dict[str, Any] = envelope["frame"]
@@ -82,10 +91,9 @@ class ChatModule:
         other_text = frame.get("user_id")
         if not isinstance(other_text, str):
             return _invalid(frame, "user_id", "user_id is missing")
-        try:
-            other = uuid.UUID(other_text)
-        except ValueError:
-            return _invalid(frame, "user_id", "user_id is not a UUID")
+        if not _CANONICAL_UUID.fullmatch(other_text):
+            return _invalid(frame, "user_id", NOT_A_UUID)
+        other = uuid.UUID(other_text)
         caller = uuid.UUID(caller_id)  # verified by the gateway (a token claim)
         conv_id = direct_conversation_id(caller, other)
         users = {caller, other}  # one user in a chat with yourself
@@ -103,7 +111,7 @@ class ChatModule:
                 status = await self._users.status(other)
             except UsersUnavailable:
                 return _unavailable(frame)
-            if status is not UserStatus.ACTIVE:  # unknown, or blocked: answered alike
+            if status is not UserStatus.ACTIVE:  # unknown, blocked, any other status: alike
                 return _error(frame, "unknown_user", "no such user")
 
         try:

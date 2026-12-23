@@ -18,6 +18,7 @@ from tests.conftest import (
     assert_open,
     eventually,
     frames_until_closed,
+    gateway_error,
     needs_redis,
 )
 
@@ -53,7 +54,7 @@ async def test_heartbeat_closes_a_socket_taken_by_another_gateway(
     await redis.set(f"conn:{device.device_id}", "another-gateway", ex=90)
     await server.gateway.heartbeat_round()
     frames, code = await frames_until_closed(device.ws)
-    assert (frames, code) == ([{"type": "error", "error": "replaced"}], 4006)
+    assert (frames, code) == ([gateway_error("replaced")], 4006)
     await asyncio.sleep(0.1)
     assert await redis.get(f"conn:{device.device_id}") == "another-gateway"  # not deleted
 

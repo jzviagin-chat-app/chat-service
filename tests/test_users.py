@@ -41,6 +41,12 @@ async def test_blocked() -> None:
     assert await users.status(USER) == UserStatus.BLOCKED
 
 
+@pytest.mark.parametrize("status", ["deleted", "suspended", ""])
+async def test_any_other_status(status: str) -> None:
+    users, _ = users_answering(httpx.Response(200, json={"user_id": str(USER), "status": status}))
+    assert await users.status(USER) == UserStatus.OTHER
+
+
 async def test_unknown() -> None:
     users, _ = users_answering(
         httpx.Response(404, json={"error": "unknown_user", "message": "no such user"})
@@ -56,7 +62,8 @@ async def test_unknown() -> None:
         httpx.Response(500, text="oops"),
         httpx.Response(503, json={"error": "unavailable"}),
         httpx.Response(404, json={"detail": "Not Found"}),  # a wrong URL, not an unknown user
-        httpx.Response(200, json={"user_id": str(USER), "status": "deleted"}),  # not known yet
+        httpx.Response(200, json={"user_id": str(USER)}),  # no status
+        httpx.Response(200, json={"user_id": str(USER), "status": 3}),
         httpx.Response(200, text="not json"),
         httpx.Response(200, json=["a", "list"]),
         httpx.ReadTimeout("slow"),

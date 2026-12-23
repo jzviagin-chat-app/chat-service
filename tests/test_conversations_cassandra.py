@@ -38,7 +38,7 @@ class ActiveUsers:
 
 def make_chat(cassandra: CassandraManager, now: datetime = NOW) -> ChatModule:
     return ChatModule(
-        ConversationStore(cassandra), ActiveUsers(), connected=lambda: True, now=lambda: now
+        ConversationStore(cassandra), ActiveUsers(), available=lambda: True, now=lambda: now
     )
 
 

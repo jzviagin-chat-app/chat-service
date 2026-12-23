@@ -41,6 +41,7 @@ from chat_service.config import Settings, get_settings
 from chat_service.core.cassandra_manager import CassandraManager, connect_driver
 from chat_service.core.redis_manager import RedisManagerError
 from chat_service.gateway.hub import Gateway
+from chat_service.gateway.protocol import MESSAGES
 from chat_service.server import websocket_limits
 
 load_dotenv()  # a local .env may set TEST_REDIS_URL (real environment variables win)
@@ -236,6 +237,7 @@ _TEST_ENV = {
     "HEARTBEAT_INTERVAL_SECONDS": "3600",
     "REVOKED_CHECK_INTERVAL_SECONDS": "3600",
     "REDIS_STARTUP_TIMEOUT_SECONDS": "5",
+    "CHAT_CHECK_INTERVAL_SECONDS": "3600",  # chat_round only when a test calls it
     "METRICS_PORT": "0",  # any free port (several servers may run at once)
 }
 
@@ -347,6 +349,11 @@ async def assert_open(ws: ClientConnection) -> None:
     assert await recv(ws) == {"type": "pong"}
 
 
+def gateway_error(code: str, **extra: Any) -> dict[str, Any]:
+    """An error frame as the gateway sends it: every one has its code's message (§1)."""
+    return {"type": "error", "error": code, "message": MESSAGES[code], **extra}
+
+
 def auth_frame(token: str, **extra: Any) -> dict[str, Any]:
     return {"type": "auth", "token": token, "protocol": 1, **extra}
 
@@ -391,6 +398,25 @@ async def eventually(check: Callable[[], Awaitable[bool]], wait: float = 3.0) ->
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached in time")
         await asyncio.sleep(0.02)
+
+
+# ---- the chat backend ----
+
+
+class FakeBackend:
+    """A chat backend (gateway/backend.py) answering with `handle`; `up` is its available()."""
+
+    def __init__(
+        self, handle: Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]]]], up: bool = True
+    ) -> None:
+        self._handle = handle
+        self.up = up
+
+    async def handle(self, envelope: dict[str, Any]) -> list[dict[str, Any]]:
+        return await self._handle(envelope)
+
+    def available(self) -> bool:
+        return self.up
 
 
 # ---- Cassandra ----

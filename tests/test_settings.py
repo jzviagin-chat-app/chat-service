@@ -33,10 +33,9 @@ def test_defaults(settings_env: pytest.MonkeyPatch) -> None:
     assert (s.cassandra_username, s.cassandra_password) == (None, None)
     assert (s.cassandra_timeout_seconds, s.cassandra_failure_threshold) == (2, 3)
     assert s.cassandra_connect_retry_seconds == 2
-    assert (s.cassandra_probe_interval_seconds, s.cassandra_outage_probe_interval_seconds) == (
-        10,
-        3,
-    )
+    assert s.cassandra_probe_interval_seconds == 10
+    assert s.cassandra_outage_probe_interval_seconds == 1
+    assert (s.chat_check_interval_seconds, s.chat_unavailable_grace_seconds) == (1, 10)
     assert (s.auth_internal_url, s.auth_internal_timeout_seconds) == ("http://auth:8000", 2)
 
 

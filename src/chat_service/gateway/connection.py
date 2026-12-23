@@ -1,7 +1,7 @@
 """One device's socket: authentication, the frame loop, renewal, expiry (docs/GATEWAY.md R1, R3-R7).
 
 Each socket is served by one coroutine (`run`), the FastAPI WebSocket route's task. It reads one
-frame, handles it completely (including waiting for the chat handler's answer), and only then reads
+frame, handles it completely (including waiting for the chat backend's answer), and only then reads
 the next: that is the "one frame at a time per device" rule. A few things happen outside that
 reading task, and may close the socket at any moment: the token-expiry and renewal timers (small
 tasks of their own), the heartbeat / revoked sweeps and the holder channel (gateway/hub.py, which
@@ -82,6 +82,14 @@ class DeviceSocket:
     async def run(self) -> None:
         """Serve the socket until it closes. Never raises for things the app did."""
         await self._ws.accept()
+        if self._gw.chat_down:  # R7.6: refused before auth, nothing verified or registered
+            await self.close(
+                Close.TRY_AGAIN_LATER,
+                protocol.error(Error.UNAVAILABLE),
+                reason="chat_unavailable",
+            )
+            self._count_close()
+            return
         if self._gw.unauthenticated >= self._settings.max_unauthenticated:
             await self.close(Close.TRY_AGAIN_LATER, reason="too_many_unauthenticated")
             self._count_close()
@@ -340,7 +348,7 @@ class DeviceSocket:
         if kind not in protocol.CHAT_TYPES:  # R7.5: before the token rules (no token needed)
             REFUSED_FRAMES.labels("unknown_type").inc()
             if "ref" in frame:
-                await self.send(protocol.unknown_type(frame))
+                await self.send(protocol.error(Error.UNKNOWN_TYPE, frame))
             return
         if self.awaiting_renewal:
             REFUSED_FRAMES.labels("auth_required").inc()
@@ -366,7 +374,7 @@ class DeviceSocket:
             envelope["traceparent"] = carrier["traceparent"]
         try:
             async with asyncio.timeout(self._settings.handler_timeout_seconds):
-                replies = await self._gw.handler(envelope)
+                replies = await self._gw.backend.handle(envelope)
         except TimeoutError:
             log.warning("chat handler timed out", extra={"device_id": self.claims.device_id})
             replies = [protocol.error(Error.UNAVAILABLE, frame)]

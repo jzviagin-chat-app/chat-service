@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     # During a Redis outage revoked devices can't be seen: frames are forwarded only for tokens
     # issued less than this long ago (an honest app renews; a revoked device can't get a token).
     outage_token_max_age: PositiveFloat = 120.0
+    # Chat down (R7.6): the chat backend's available() is checked this often; unavailable this long
+    # in a row closes every socket with 1013 and refuses new ones until it is available again.
+    chat_check_interval_seconds: PositiveFloat = 1.0
+    chat_unavailable_grace_seconds: PositiveFloat = 10.0
 
     # ---- Cassandra (the chat module's data, docs/CHAT.md C1) ----
     # Contact points, comma-separated; the driver finds the other nodes itself.
@@ -109,7 +113,7 @@ class Settings(BaseSettings):
     cassandra_failure_threshold: PositiveInt = 3  # failed calls in a row: the manager opens
     cassandra_connect_retry_seconds: PositiveFloat = 2.0  # first connection, until it succeeds
     cassandra_probe_interval_seconds: PositiveFloat = 10.0
-    cassandra_outage_probe_interval_seconds: PositiveFloat = 3.0  # while open
+    cassandra_outage_probe_interval_seconds: PositiveFloat = 1.0  # while open: recovery in ~3 s
 
     # ---- auth-service's internal API (ARCHITECTURE.md §5.4) ----
     auth_internal_url: NonEmpty = "http://auth:8000"

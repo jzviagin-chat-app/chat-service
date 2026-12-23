@@ -98,11 +98,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.internal_api_token.get_secret_value(),
             tracer,
         ),
-        connected=lambda: cassandra.connected,
+        available=lambda: cassandra.available,
     )
     CHAT_CASSANDRA_UNAVAILABLE.set_function(lambda: 0.0 if cassandra.available else 1.0)
     app.state.chat = chat
-    app.state.chat_healthy = chat.healthy
     http = httpx.AsyncClient(timeout=settings.jwks_timeout_seconds, transport=make_jwks_transport())
     jwks = Jwks(
         http,
@@ -113,12 +112,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     verifier = TokenVerifier(
         jwks, issuer=settings.jwt_issuer, leeway_seconds=settings.token_leeway_seconds
     )
-    gateway = Gateway(settings, redis, verifier, chat.handle, tracer)
+    gateway = Gateway(settings, redis, verifier, chat, tracer)  # chat = the chat backend
     app.state.gateway = gateway
+    app.state.ready = gateway.ready
     metrics_server = MetricsServer.start(settings.metrics_port)
     app.state.metrics_port = metrics_server.port  # the real one when METRICS_PORT=0
     try:
-        cassandra.start()  # returns at once; /healthz stays 503 until it has connected
+        cassandra.start()  # returns at once; /healthz is 503 while it isn't available
         await redis.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
         await gateway.start()  # the first revoked scan, before any socket is accepted
         log.info("started", extra={"environment": settings.environment})
@@ -148,8 +148,8 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json" if dev else None,
     )
-    # Replaced by the chat module's healthy() at startup (lifespan): not ready before that.
-    app.state.chat_healthy = lambda: False
+    # Replaced by the gateway's ready() at startup (lifespan): not ready before that.
+    app.state.ready = lambda: False
     app.include_router(health.router)
     app.include_router(routes.router)
     return app

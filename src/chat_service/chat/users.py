@@ -1,7 +1,7 @@
 """Other users, as auth-service knows them: its internal user check (ARCHITECTURE.md §5.4).
 
 GET {AUTH_INTERNAL_URL}/internal/users/{user_id}, header X-Internal-Token:
-  200 {"user_id": ..., "status": "active" | "blocked"}
+  200 {"user_id": ..., "status": "active" | "blocked"}   (more statuses later, e.g. "deleted")
   404 {"error": "unknown_user", ...}
   401 / 422 / 429 / 5xx: our problem or auth's, never the user's
 """
@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 class UserStatus(enum.Enum):
     ACTIVE = "active"
     BLOCKED = "blocked"
+    OTHER = "other"  # another status auth reports (e.g. a future "deleted")
     UNKNOWN = "unknown"  # no such user
 
 
@@ -65,11 +66,14 @@ class AuthUsers:
         body = _json_object(response)
         if response.status_code == 404 and body.get("error") == "unknown_user":
             return UserStatus.UNKNOWN
-        if response.status_code == 200 and body.get("status") == "active":
-            return UserStatus.ACTIVE
-        if response.status_code == 200 and body.get("status") == "blocked":
-            return UserStatus.BLOCKED
-        # 401 (wrong password), 429, 5xx, a 404 from a wrong URL, a status we don't know yet.
+        status = body.get("status")
+        if response.status_code == 200 and isinstance(status, str):
+            if status == UserStatus.ACTIVE.value:
+                return UserStatus.ACTIVE
+            if status == UserStatus.BLOCKED.value:
+                return UserStatus.BLOCKED
+            return UserStatus.OTHER
+        # 401 (wrong password), 429, 5xx, a 404 from a wrong URL, a 200 without a status.
         log.warning("user check failed", extra={"status_code": response.status_code})
         raise UsersUnavailable(f"auth-service answered {response.status_code}")
 

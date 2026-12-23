@@ -12,11 +12,13 @@ from websockets.asyncio.client import connect
 from tests.conftest import (
     Connect,
     FakeAuth,
+    FakeBackend,
     Server,
     StartServer,
     assert_open,
     auth_frame,
     frames_until_closed,
+    gateway_error,
     needs_redis,
     recv,
     send,
@@ -46,14 +48,14 @@ async def test_renewal_for_another_device_closes_4002(
     device = await connect_device(server)
     await send(device.ws, auth_frame(fake_auth.token(device_id=str(uuid.uuid7()))))
     frames, code = await frames_until_closed(device.ws)
-    assert (frames, code) == ([{"type": "error", "error": "invalid_token"}], 4002)
+    assert (frames, code) == ([gateway_error("invalid_token")], 4002)
 
 
 async def test_a_bad_renewal_token_closes_at_once(server: Server, connect_device: Connect) -> None:
     device = await connect_device(server)
     await send(device.ws, auth_frame("not-a-token"))
     frames, code = await frames_until_closed(device.ws)
-    assert (frames, code) == ([{"type": "error", "error": "invalid_token"}], 4002)
+    assert (frames, code) == ([gateway_error("invalid_token")], 4002)
 
 
 async def test_renewal_of_a_revoked_device_signs_it_out(
@@ -82,7 +84,7 @@ async def test_expiry_asks_for_a_new_token_then_closes_after_the_grace(
     assert await recv(device.ws) == {"type": "auth_required"}
     await assert_open(device.ws)
     frames, code = await frames_until_closed(device.ws)
-    assert (frames, code) == ([{"type": "error", "error": "token_expired"}], 4003)
+    assert (frames, code) == ([gateway_error("token_expired")], 4003)
 
 
 async def test_a_renewal_within_the_grace_keeps_the_socket(
@@ -140,7 +142,7 @@ async def test_the_rate_limit_runs_before_the_revoked_check(
     await assert_open(device.ws)  # the ping took the other
     await redis.set(f"revoked:device:{device.device_id}", "1")
     await send(device.ws, {"type": "ping"})
-    assert await recv(device.ws) == {"type": "error", "error": "rate_limited"}  # not signed_out
+    assert await recv(device.ws) == gateway_error("rate_limited")  # not signed_out
 
 
 # ---- limits (R6) ----
@@ -155,7 +157,7 @@ async def test_rate_limit_refuses_then_closes_after_10_in_a_row(
     for _ in range(10):
         await send(device.ws, {"type": "ping"})
     frames, code = await frames_until_closed(device.ws)
-    assert frames == [{"type": "error", "error": "rate_limited"}] * 10
+    assert frames == [gateway_error("rate_limited")] * 10
     assert code == 4007
 
 
@@ -166,21 +168,21 @@ async def test_rate_limit_counts_frames_before_auth(
     async with connect(server.url) as ws:
         await send(ws, {"type": "ping"})  # ignored, but counted
         await send(ws, auth_frame(fake_auth.token()))
-        assert await recv(ws) == {"type": "error", "error": "rate_limited"}
+        assert await recv(ws) == gateway_error("rate_limited")
 
 
 async def test_frames_too_large_are_dropped(start_server: StartServer, fake_auth: FakeAuth) -> None:
     server = await start_server(MAX_FRAME_BYTES_UNAUTHENTICATED="2000", MAX_FRAME_BYTES="4000")
     async with connect(server.url) as ws:
         await send(ws, {"type": "auth", "padding": "x" * 2100})
-        assert await recv(ws) == {"type": "error", "error": "frame_too_large"}
+        assert await recv(ws) == gateway_error("frame_too_large")
         await send(ws, auth_frame(fake_auth.token()))  # still open; a normal auth works
         assert (await recv(ws))["type"] == "auth_ok"
         await send(ws, {"type": "ping", "padding": "x" * 3000})  # fine after auth
         assert await recv(ws) == {"type": "pong"}
         # 2100 characters but 4200 bytes in UTF-8 (sent unescaped): the limit counts bytes.
         await ws.send(json.dumps({"type": "ping", "padding": "é" * 2100}, ensure_ascii=False))
-        assert await recv(ws) == {"type": "error", "error": "frame_too_large"}
+        assert await recv(ws) == gateway_error("frame_too_large")
         await assert_open(ws)
 
 
@@ -210,7 +212,7 @@ async def test_bad_frames_are_refused_and_the_socket_stays(
     device = await connect_device(server)
     for bad in (b"\x00binary", "not json", "[1, 2]", '"text"', '{"no": "type"}', '{"type": 5}'):
         await device.ws.send(bad)
-        assert await recv(device.ws) == {"type": "error", "error": "bad_frame"}
+        assert await recv(device.ws) == gateway_error("bad_frame")
     await send(device.ws, {"type": "ping", "unknown": "ignored"})
     assert await recv(device.ws) == {"type": "pong"}
 
@@ -237,7 +239,7 @@ class FakeChat:
 
 async def test_frames_are_forwarded_in_an_envelope(server: Server, connect_device: Connect) -> None:
     chat = FakeChat()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     frame = {"type": "send", "ref": 1, "to": "someone", "extra": [1, 2]}
     await send(device.ws, frame)
@@ -252,7 +254,7 @@ async def test_ping_and_auth_are_not_forwarded(
     server: Server, connect_device: Connect, fake_auth: FakeAuth
 ) -> None:
     chat = FakeChat()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await assert_open(device.ws)
     await send(device.ws, auth_frame(fake_auth.token(device_id=device.device_id)))
@@ -263,7 +265,7 @@ async def test_ping_and_auth_are_not_forwarded(
 async def test_one_frame_at_a_time(server: Server, connect_device: Connect) -> None:
     chat = FakeChat()
     chat.release = asyncio.Event()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await send(device.ws, {"type": "send", "ref": 1})
     await send(device.ws, {"type": "send", "ref": 2})
@@ -280,10 +282,10 @@ async def test_a_slow_handler_answers_unavailable(
     server = await start_server(HANDLER_TIMEOUT_SECONDS="0.2")
     chat = FakeChat()
     chat.release = asyncio.Event()  # never set
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await send(device.ws, {"type": "send", "ref": "r-1"})
-    assert await recv(device.ws) == {"type": "error", "error": "unavailable", "ref": "r-1"}
+    assert await recv(device.ws) == gateway_error("unavailable", ref="r-1")
     await assert_open(device.ws)
 
 
@@ -292,10 +294,10 @@ async def test_a_failing_handler_answers_unavailable(
 ) -> None:
     chat = FakeChat()
     chat.fail = True
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await send(device.ws, {"type": "send"})  # no ref: none in the answer
-    assert await recv(device.ws) == {"type": "error", "error": "unavailable"}
+    assert await recv(device.ws) == gateway_error("unavailable")
     await assert_open(device.ws)
 
 
@@ -314,7 +316,7 @@ async def test_the_chat_module_answers_send_unavailable(
 
 async def test_create_conversation_is_forwarded(server: Server, connect_device: Connect) -> None:
     chat = FakeChat()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     frame = {"type": "create_conversation", "ref": "c", "user_id": "u"}
     await send(device.ws, frame)
@@ -342,7 +344,7 @@ async def test_an_unknown_type_with_a_ref_gets_unknown_type(
     server: Server, connect_device: Connect
 ) -> None:
     chat = FakeChat()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await send(device.ws, {"type": "rename_chat", "ref": [1, "x"]})
     assert await recv(device.ws) == {
@@ -359,7 +361,7 @@ async def test_an_unknown_type_without_a_ref_is_ignored(
     server: Server, connect_device: Connect
 ) -> None:
     chat = FakeChat()
-    server.gateway.handler = chat.handle
+    server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     await send(device.ws, {"type": "typing"})
     await assert_open(device.ws)  # the pong is the next frame: nothing was answered
@@ -389,7 +391,7 @@ async def test_a_handler_error_log_has_the_type_but_not_the_message(
     async def leaky(envelope: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError(f"cannot handle {secret}")
 
-    server.gateway.handler = leaky
+    server.gateway.backend = FakeBackend(leaky)
     records: list[logging.LogRecord] = []
 
     class Catch(logging.Handler):
@@ -402,7 +404,7 @@ async def test_a_handler_error_log_has_the_type_but_not_the_message(
     try:
         device = await connect_device(server)
         await send(device.ws, {"type": "send", "text": secret})
-        assert await recv(device.ws) == {"type": "error", "error": "unavailable"}
+        assert await recv(device.ws) == gateway_error("unavailable")
     finally:
         logger.removeHandler(catch)
     [failed] = [r for r in records if r.getMessage() == "chat handler failed"]

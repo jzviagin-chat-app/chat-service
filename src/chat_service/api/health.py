@@ -1,10 +1,12 @@
-"""Health checks (infrastructure, not a feature): the Kubernetes probes in k8s/chat.yaml use them.
+"""Health checks (infrastructure, not a feature): the Kubernetes probes in k8s/chat.yaml use them
+(docs/GATEWAY.md R7.4).
 
-/livez     liveness: always 200. Nothing the chat module, Redis or Cassandra does should make
-           Kubernetes restart the pod (a restart would not bring them back).
-/healthz   startup and readiness: 503 while the chat module reports unhealthy (before its first
-           Cassandra connection, docs/CHAT.md §3); the readiness probe then keeps the pod out of the
-           Service. The app answers neither before startup is done (Redis, docs/GATEWAY.md R9.1).
+/livez     liveness and startup: 200 once the app has started (uvicorn answers nothing before
+           startup is done: Redis and the first revoked scan). Never depends on chat, Redis or
+           Cassandra: a restart would not bring them back.
+/healthz   readiness only: 200 while the gateway is ready (started, and the chat backend available
+           right now), else 503: the readiness probe then takes the pod out of the Service, so new
+           connections go to other pods.
 """
 
 from fastapi import APIRouter, Request, Response
@@ -22,7 +24,7 @@ async def livez() -> dict[str, bool]:
 @router.get("/healthz")
 async def healthz(request: Request, response: Response) -> dict[str, str | bool]:
     s = get_settings()
-    ok = bool(request.app.state.chat_healthy())
+    ok = bool(request.app.state.ready())
     if not ok:
         response.status_code = 503
     return {"ok": ok, "service": s.service_name, "instance": s.pod_name}
