@@ -9,6 +9,7 @@ GET {AUTH_INTERNAL_URL}/internal/users/{user_id}, header X-Internal-Token:
 import enum
 import logging
 import uuid
+from dataclasses import dataclass
 
 import httpx
 from opentelemetry import trace
@@ -23,11 +24,15 @@ class UserStatus(enum.Enum):
     BLOCKED = "blocked"
     OTHER = "other"  # another status auth reports (e.g. a future "deleted")
     UNKNOWN = "unknown"  # no such user
+    # The check itself failed (auth-service unreachable, slow, refusing us, or an unexpected
+    # answer): nothing is known about the user.
+    CHECK_FAILED = "check_failed"
 
 
-class UsersUnavailable(Exception):
-    """The check failed (auth-service unreachable, slow, refusing us, or an unexpected answer):
-    nothing is known about the user."""
+@dataclass(frozen=True)
+class UserCheck:
+    status: UserStatus
+    failure: str = ""  # CHECK_FAILED only: why, e.g. "auth-service answered 401", "ConnectTimeout"
 
 
 class AuthUsers:
@@ -43,18 +48,15 @@ class AuthUsers:
         self._token = token
         self._tracer = tracer or trace.NoOpTracer()
 
-    async def status(self, user_id: uuid.UUID) -> UserStatus:
-        """ACTIVE, BLOCKED or UNKNOWN; raises UsersUnavailable for anything else. No retry."""
+    async def status(self, user_id: uuid.UUID) -> UserCheck:
+        """What auth-service says about the user; CHECK_FAILED (with the reason) when it couldn't
+        be asked or gave an unexpected answer. Never raises for a failed check. No retry."""
         with self._tracer.start_as_current_span("auth.user_check", kind=trace.SpanKind.CLIENT):
-            try:
-                status = await self._ask(user_id)
-            except UsersUnavailable:
-                CHAT_USER_CHECKS.labels("error").inc()
-                raise
-            CHAT_USER_CHECKS.labels(status.value).inc()
-            return status
+            check = await self._ask(user_id)
+            CHAT_USER_CHECKS.labels(check.status.value).inc()
+            return check
 
-    async def _ask(self, user_id: uuid.UUID) -> UserStatus:
+    async def _ask(self, user_id: uuid.UUID) -> UserCheck:
         try:
             response = await self._http.get(
                 f"{self._base_url}/internal/users/{user_id}",
@@ -62,20 +64,23 @@ class AuthUsers:
             )
         except httpx.HTTPError as e:  # timeouts and network errors
             log.warning("user check failed", extra={"error": type(e).__name__})
-            raise UsersUnavailable from e
+            return UserCheck(UserStatus.CHECK_FAILED, type(e).__name__)
         body = _json_object(response)
         if response.status_code == 404 and body.get("error") == "unknown_user":
-            return UserStatus.UNKNOWN
+            return UserCheck(UserStatus.UNKNOWN)
         status = body.get("status")
         if response.status_code == 200 and isinstance(status, str):
             if status == UserStatus.ACTIVE.value:
-                return UserStatus.ACTIVE
+                return UserCheck(UserStatus.ACTIVE)
             if status == UserStatus.BLOCKED.value:
-                return UserStatus.BLOCKED
-            return UserStatus.OTHER
+                return UserCheck(UserStatus.BLOCKED)
+            return UserCheck(UserStatus.OTHER)
         # 401 (wrong password), 429, 5xx, a 404 from a wrong URL, a 200 without a status.
         log.warning("user check failed", extra={"status_code": response.status_code})
-        raise UsersUnavailable(f"auth-service answered {response.status_code}")
+        failure = f"auth-service answered {response.status_code}"
+        if response.status_code == 200:
+            failure += " without a status"
+        return UserCheck(UserStatus.CHECK_FAILED, failure)
 
 
 def _json_object(response: httpx.Response) -> dict[str, object]:

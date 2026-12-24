@@ -11,7 +11,7 @@ from httpx2 import AsyncClient
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import ConversationStore, month_bucket
 from chat_service.chat.module import ChatModule
-from chat_service.chat.users import UserStatus
+from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraManager
 from tests.conftest import (
     TEST_CASSANDRA_HOSTS,
@@ -32,8 +32,8 @@ NOW = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
 
 
 class ActiveUsers:
-    async def status(self, user_id: uuid.UUID) -> UserStatus:
-        return UserStatus.ACTIVE
+    async def status(self, user_id: uuid.UUID) -> UserCheck:
+        return UserCheck(UserStatus.ACTIVE)
 
 
 def make_chat(cassandra: CassandraManager, now: datetime = NOW) -> ChatModule:

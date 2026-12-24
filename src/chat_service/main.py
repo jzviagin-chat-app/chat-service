@@ -99,6 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             tracer,
         ),
         available=lambda: cassandra.available,
+        debug=settings.environment == "dev",  # error messages say the exact cause
     )
     CHAT_CASSANDRA_UNAVAILABLE.set_function(lambda: 0.0 if cassandra.available else 1.0)
     app.state.chat = chat

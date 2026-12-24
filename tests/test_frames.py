@@ -333,7 +333,7 @@ async def test_create_conversation_without_cassandra_is_unavailable(
         "type": "error",
         "ref": 1,
         "error": "unavailable",
-        "message": "try again later",
+        "message": "storage unavailable",
     }
 
 

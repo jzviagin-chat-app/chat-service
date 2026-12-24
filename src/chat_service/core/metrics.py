@@ -111,9 +111,9 @@ CHAT_REQUESTS = Counter(
 )
 CHAT_USER_CHECKS = Counter(
     "chat_user_checks_total",
-    "auth-service user checks, by outcome (active, blocked, other, unknown, error)",
+    "auth-service user checks, by outcome (active, blocked, other, unknown, check_failed)",
     ["outcome"],
 )
 CHAT_CASSANDRA_UNAVAILABLE = Gauge(
-    "chat_cassandra_unavailable", "1 while Cassandra can't be used (not connected yet, or open)"
+    "chat_cassandra_unavailable", "1 while Cassandra can't be used (no session yet, or open)"
 )

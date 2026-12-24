@@ -10,7 +10,7 @@ import pytest
 
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.module import ChatModule
-from chat_service.chat.users import UserStatus, UsersUnavailable
+from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraUnavailable
 
 CALLER = uuid.UUID("0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f")
@@ -30,7 +30,7 @@ class FakeStore:
     async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]:
         self.calls.append("members")
         if self.fail_on == "members":
-            raise CassandraCallFailed("execute")
+            raise CassandraCallFailed("execute") from TimeoutError()
         return set(self.rows.get(conv_id, set()))
 
     async def create_direct(
@@ -38,7 +38,7 @@ class FakeStore:
     ) -> None:
         self.calls.append("create")
         if self.fail_on == "create":
-            raise CassandraCallFailed("batch")
+            raise CassandraCallFailed("batch") from TimeoutError()
         self.created.append((conv_id, set(users), now))
         self.rows.setdefault(conv_id, set()).update(users)
 
@@ -46,14 +46,14 @@ class FakeStore:
 class FakeUsers:
     def __init__(self) -> None:
         self.statuses = {OTHER: UserStatus.ACTIVE, CALLER: UserStatus.ACTIVE}
-        self.down = False
+        self.failure: str | None = None  # set: the check fails with this reason
         self.asked: list[uuid.UUID] = []
 
-    async def status(self, user_id: uuid.UUID) -> UserStatus:
+    async def status(self, user_id: uuid.UUID) -> UserCheck:
         self.asked.append(user_id)
-        if self.down:
-            raise UsersUnavailable
-        return self.statuses.get(user_id, UserStatus.UNKNOWN)
+        if self.failure is not None:
+            return UserCheck(UserStatus.CHECK_FAILED, self.failure)
+        return UserCheck(self.statuses.get(user_id, UserStatus.UNKNOWN))
 
 
 @pytest.fixture
@@ -71,10 +71,20 @@ def chat(store: FakeStore, users: FakeUsers) -> ChatModule:
     return ChatModule(store, users, available=lambda: True, now=lambda: NOW)
 
 
-async def ask(chat: ChatModule, frame: dict[str, Any], caller: uuid.UUID = CALLER) -> Any:
-    replies = await chat.handle(
-        {"user_id": str(caller), "device_id": str(uuid.uuid7()), "frame": frame}
-    )
+async def ask(
+    chat: ChatModule,
+    frame: dict[str, Any],
+    caller: uuid.UUID = CALLER,
+    traceparent: str | None = None,
+) -> Any:
+    envelope: dict[str, Any] = {
+        "user_id": str(caller),
+        "device_id": str(uuid.uuid7()),
+        "frame": frame,
+    }
+    if traceparent is not None:
+        envelope["traceparent"] = traceparent
+    replies = await chat.handle(envelope)
     assert len(replies) == 1, replies
     return replies[0]
 
@@ -86,7 +96,18 @@ def create(user_id: Any = str(OTHER), **extra: Any) -> dict[str, Any]:
     return frame
 
 
-UNAVAILABLE = {"type": "error", "ref": "r1", "error": "unavailable", "message": "try again later"}
+STORAGE_UNAVAILABLE = {
+    "type": "error",
+    "ref": "r1",
+    "error": "unavailable",
+    "message": "storage unavailable",
+}
+USER_CHECK_FAILED = {
+    "type": "error",
+    "ref": "r1",
+    "error": "unavailable",
+    "message": "user check failed",
+}
 UNKNOWN_USER = {"type": "error", "ref": "r1", "error": "unknown_user", "message": "no such user"}
 
 
@@ -215,8 +236,8 @@ async def test_any_other_status_is_answered_like_an_unknown_user(
 async def test_auth_failing_is_unavailable(
     chat: ChatModule, store: FakeStore, users: FakeUsers
 ) -> None:
-    users.down = True
-    assert await ask(chat, create()) == UNAVAILABLE
+    users.failure = "auth-service answered 401"
+    assert await ask(chat, create()) == USER_CHECK_FAILED  # prod: the fixed text only
     assert store.created == []
 
 
@@ -227,7 +248,7 @@ async def test_cassandra_unavailable_answers_at_once(
     chat: ChatModule, store: FakeStore, users: FakeUsers
 ) -> None:
     store.available = False
-    assert await ask(chat, create()) == UNAVAILABLE
+    assert await ask(chat, create()) == STORAGE_UNAVAILABLE
     assert store.calls == [] and users.asked == []  # no query, no auth call
 
 
@@ -236,7 +257,7 @@ async def test_a_cassandra_failure_is_unavailable(
     chat: ChatModule, store: FakeStore, where: str
 ) -> None:
     store.fail_on = where
-    assert await ask(chat, create()) == UNAVAILABLE
+    assert await ask(chat, create()) == STORAGE_UNAVAILABLE
 
 
 async def test_cassandra_skipping_a_call_is_unavailable(chat: ChatModule, store: FakeStore) -> None:
@@ -244,7 +265,7 @@ async def test_cassandra_skipping_a_call_is_unavailable(chat: ChatModule, store:
         raise CassandraUnavailable("open")
 
     store.members = skipped  # type: ignore[method-assign]
-    assert await ask(chat, create()) == UNAVAILABLE
+    assert await ask(chat, create()) == STORAGE_UNAVAILABLE
 
 
 # ---- other frames, health ----
@@ -262,6 +283,94 @@ async def test_send_is_unavailable_until_step_5(chat: ChatModule) -> None:
 async def test_other_types_get_no_answer(chat: ChatModule) -> None:
     envelope = {"user_id": str(CALLER), "device_id": "d", "frame": {"type": "typing", "ref": 1}}
     assert await chat.handle(envelope) == []
+
+
+# ---- error details: dev causes, trace_id (docs/CHAT.md §1) ----
+
+TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+@pytest.fixture
+def dev_chat(store: FakeStore, users: FakeUsers) -> ChatModule:
+    return ChatModule(store, users, available=lambda: True, debug=True, now=lambda: NOW)
+
+
+async def test_dev_names_the_auth_failure(dev_chat: ChatModule, users: FakeUsers) -> None:
+    users.failure = "auth-service answered 401"
+    reply = await ask(dev_chat, create())
+    assert reply["message"] == "user check failed: auth-service answered 401"
+
+
+async def test_dev_names_the_storage_error_type(dev_chat: ChatModule, store: FakeStore) -> None:
+    store.fail_on = "create"
+    reply = await ask(dev_chat, create())
+    assert reply["message"] == "storage unavailable: TimeoutError"
+
+
+async def test_dev_says_why_cassandra_was_skipped(dev_chat: ChatModule, store: FakeStore) -> None:
+    async def skipped(conv_id: uuid.UUID) -> set[uuid.UUID]:
+        raise CassandraUnavailable("open")
+
+    store.members = skipped  # type: ignore[method-assign]
+    reply = await ask(dev_chat, create())
+    assert reply["message"] == "storage unavailable: cassandra: open"
+
+
+async def test_dev_cassandra_not_available(dev_chat: ChatModule, store: FakeStore) -> None:
+    store.available = False
+    reply = await ask(dev_chat, create())
+    assert reply["message"] == "storage unavailable: cassandra is not available"
+
+
+async def test_dev_leaves_other_errors_alone(dev_chat: ChatModule, users: FakeUsers) -> None:
+    del users.statuses[OTHER]
+    assert await ask(dev_chat, create()) == UNKNOWN_USER
+
+
+@pytest.mark.parametrize(
+    ("frame", "prepare"),
+    [
+        (create(), "check_failed"),
+        (create(), "storage"),
+        (create(), "unknown"),
+        (create("nope"), None),
+        ({"type": "send", "ref": "r1"}, None),
+    ],
+)
+async def test_every_error_carries_the_trace_id(
+    chat: ChatModule,
+    store: FakeStore,
+    users: FakeUsers,
+    frame: dict[str, Any],
+    prepare: str | None,
+) -> None:
+    if prepare == "check_failed":
+        users.failure = "ConnectTimeout"
+    elif prepare == "storage":
+        store.fail_on = "members"
+    elif prepare == "unknown":
+        del users.statuses[OTHER]
+    reply = await ask(chat, frame, traceparent=TRACEPARENT)
+    assert reply["type"] == "error"
+    assert reply["trace_id"] == TRACE_ID
+
+
+async def test_a_result_has_no_trace_id(chat: ChatModule) -> None:
+    reply = await ask(chat, create(), traceparent=TRACEPARENT)
+    assert reply["type"] == "result" and "trace_id" not in reply
+
+
+@pytest.mark.parametrize(
+    "traceparent",
+    [None, "garbage", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"],
+)
+async def test_no_valid_traceparent_no_trace_id(
+    chat: ChatModule, users: FakeUsers, traceparent: str | None
+) -> None:
+    del users.statuses[OTHER]
+    reply = await ask(chat, create(), traceparent=traceparent)
+    assert reply == UNKNOWN_USER
 
 
 def test_available_follows_cassandra(store: FakeStore, users: FakeUsers) -> None:
