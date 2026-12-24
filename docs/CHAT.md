@@ -20,10 +20,21 @@ Every timer and limit below is a setting (env var in brackets, default after it)
 A request is a frame `{"type":"<operation>","ref":<chosen by the app>, …}`. The answer is one frame with
 the same `ref`:
 - `{"type":"result","ref":…, …}` on success;
-- `{"type":"error","ref":…,"error":"<code>","message":"<human text>"}` on failure (some errors add
-  machine-readable fields, e.g. `field`). Apps branch on `error`, never on `message`.
+- `{"type":"error","ref":…,"error":"<code>","message":"<human text>","trace_id":"<32 hex>"}` on failure
+  (some errors add machine-readable fields, e.g. `field`). Apps branch on `error`, never on `message`.
 
 A request without a `ref` is still handled; its answer then has no `ref`.
+
+Error details (decided 2026-12-24):
+- `message` is a fixed text per cause. With `ENVIRONMENT=dev` the exact cause is appended after `": "`
+  (e.g. `user check failed: auth-service answered 401`, `user check failed: ConnectTimeout`,
+  `storage unavailable: NoHostAvailable`). In prod (the default) only the fixed text. Never tokens,
+  passwords or frame contents (only status codes and error type names).
+- `trace_id`: the request's trace id (32 lowercase hex), taken from the envelope's `traceparent`
+  (docs/GATEWAY.md §3), so the app can quote it and support can find the trace and the logs. Left out
+  when the envelope has none.
+
+Requests are dispatched by a table (request type → handler); its keys are the supported types.
 
 | Type | Answer |
 |---|---|
@@ -63,8 +74,8 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 3. Validation runs first: an invalid request touches neither Cassandra nor auth-service.
 
 ### R3. Flow
-1. The Cassandra manager is open or not connected yet (C1): `error unavailable` at once (no query, no
-   auth call).
+1. The Cassandra manager is not available (no session yet, or open; C1): `error unavailable` with
+   message `storage unavailable` at once (no query, no auth call).
 2. Read the members of `conv_id` (`conversation_members`). Both users present (self-chat: the one user):
    answer the `result` (no auth call, no write).
 3. Otherwise, if the other user is not the caller, check them with auth-service:
@@ -75,7 +86,8 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
      `deleted`, …): `error unknown_user` (answered alike: the caller learns nothing more; decided
      2026-12-23).
    - Anything else (`401`, `429`, `5xx`, a `404` without that error, a `200` whose body isn't a JSON
-     object with a string `status`, a timeout, a network error): `error unavailable`. No retry: the app
+     object with a string `status`, a timeout, a network error): the check failed (`CHECK_FAILED`, a
+     value, not an exception): `error unavailable` with message `user check failed`. No retry: the app
      retries.
 
    A chat with yourself skips the check (the caller's token was just verified).
@@ -88,7 +100,8 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 6. Answer the `result`.
 7. A repeat after a partial failure (4 done, 5 not) finds the members missing and redoes 3–5: 4 changes
    nothing, 5 writes the rows (an existing row's `joined_at` may be refreshed: accepted).
-8. Any Cassandra error or timeout in 2, 4 or 5: `error unavailable`. One attempt per query, no retry
+8. Any Cassandra error or timeout in 2, 4 or 5: `error unavailable` with message
+   `storage unavailable`. One attempt per query, no retry
    inside the request (the app retries); the failure is counted by the manager (C1.3). Each query
    times out after `CASSANDRA_TIMEOUT_SECONDS` (2), well under the gateway's 10 s handler timeout.
 9. No contacts check: any existing, active user can be added.
@@ -100,15 +113,15 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
    - `chat_requests_total{type,outcome}`: `type` = `create_conversation` or `send`; `outcome` = `ok`,
      `invalid_request`, `unknown_user`, `unavailable`;
    - `chat_user_checks_total{outcome}`: auth-service user checks: `active`, `blocked`, `other` (another
-     status), `unknown`, `error`;
-   - `chat_cassandra_unavailable` (0/1): the Cassandra manager is open or not connected yet.
+     status), `unknown`, `check_failed`;
+   - `chat_cassandra_unavailable` (0/1): the Cassandra manager has no session yet or is open.
 3. Traces: the request runs inside the gateway's span for the frame; the user check is a child span
    `auth.user_check`, each Cassandra query a child span `cassandra.execute` / `cassandra.batch` (the CQL
    text holds only `?` placeholders, never values).
 
 ## 3. Availability and health (decided 2026-12-23)
-1. `available()` is true while the Cassandra manager is connected and not open (C1): before the first
-   connection and during an outage it is false. A plain read, called often by the gateway.
+1. `available()` is true while the Cassandra manager has a session and is not open (C1): before the
+   first connection and during an outage it is false. A plain read, called often by the gateway.
 2. What the gateway does with it (docs/GATEWAY.md R7.6): `/healthz` (readiness) is 503 whenever chat is
    unavailable; after 10 s unavailable in a row every socket is closed with 1013 and new ones are
    refused until it is available again. A shorter blip only gives `unavailable` replies.
@@ -130,8 +143,9 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    `CASSANDRA_CONNECT_RETRY_SECONDS` (2) until it succeeds (new pods are blocked by the NetworkPolicy for
    a few seconds; Cassandra may be starting). Each failed attempt's driver objects are shut down. Logged:
    one `waiting for cassandra` line at the first failure (its error type), then one
-   `cassandra: connected` line with `seconds` and `attempts` (no line per attempt). `connected` tells
-   whether the first connection succeeded; `available` = connected and not open. Until then every call
+   `cassandra: connected` line with `seconds` and `attempts` (no line per attempt). `has_session` tells
+   whether the first connection succeeded (the session stays, the driver reconnects it); `available` =
+   has a session and not open. Until then every call
    raises `CassandraUnavailable` at once.
 2. **Calls.** `execute(cql, params)` runs one statement and returns its rows as dicts (an LWT's row has
    `[applied]`); `execute_batch([(cql, params), …])` runs one LOGGED batch. Statements are prepared once
@@ -142,6 +156,9 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    - `failures`: `CASSANDRA_FAILURE_THRESHOLD` (3) calls in a row failed (an error or a timeout: raised as
      `CassandraCallFailed`); a success resets the count;
    - `probe_failed`: a probe failed.
+
+   Logged once per outage: `cassandra: open` (with the reason), one `cassandra probe failed` at the
+   first failed probe of the outage (not at every probe), and `cassandra: closed` when it ends.
 4. **The probe:** `SELECT release_version FROM system.local` every `CASSANDRA_PROBE_INTERVAL_SECONDS`
    (10), every `CASSANDRA_OUTAGE_PROBE_INTERVAL_SECONDS` (1) while open, starting after the first
    connection. A probe that succeeds while open closes it (`recovered`); only the probe closes it.
@@ -157,12 +174,15 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    `asyncio.to_thread`. Its loops never die: an unexpected error is logged (type and location), then a
    1 s pause, then it goes on.
 7. **Shutdown:** the loops stop, then the cluster is shut down (in a thread).
-8. **The driver's own logs are kept, without floods** (decided 2026-12-23). During an outage the driver
+8. **The driver's own logs are kept, without floods** (decided 2026-12-23; lock and cap 2026-12-24). During an outage the driver
    logs the same failure every second or two. A generic filter (`core/log_dedup.py`, `RepeatFilter`),
    installed by the manager on the `cassandra` loggers:
    - the first record of a message (same logger + same message template) passes, with its traceback;
    - repeats are dropped for 5 min (from the last one that passed);
    - after that the next one passes with ` (repeated N times)` added (N = the dropped ones);
    - different messages are never suppressed by each other;
-   - it is reset when the manager closes (Cassandra back), so the next outage starts fresh.
+   - it is reset when the manager closes (Cassandra back), so the next outage starts fresh;
+   - thread-safe (a lock around filtering and reset: the driver logs from its own threads);
+   - bounded: at most 1000 remembered messages; when full, entries whose window has passed are
+     dropped first, then the oldest.
    The manager's own `cassandra: open` / `cassandra: closed` lines are not filtered.

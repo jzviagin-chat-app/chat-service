@@ -37,7 +37,7 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 | `{"type":"upgrade_required","min_protocol":1}` | Unsupported `protocol`; closes with 4005 |
 | `{"type":"resync"}` | Live pushes may have been missed (after a Redis outage): sync from the cursor |
 | `{"type":"pong"}` | Answer to `ping` |
-| `{"type":"error","error":"<code>","message":"<text>"[,"ref":...]}` | See the codes below |
+| `{"type":"error","error":"<code>","message":"<text>"[,"ref":...][,"trace_id":...]}` | See the codes below |
 | frames from chat | Whatever the chat module answers (§3): `result` / `error` with the request's `ref` (docs/CHAT.md §1) |
 
 Gateway error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
@@ -45,6 +45,17 @@ Gateway error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavaila
 `message` (debug text, one fixed text per code, `protocol.MESSAGES`; decided 2026-12-23): apps branch on
 `error`, never on `message`. `ref` is added only to `unavailable` and `unknown_type` answers for a
 frame that had one. The chat module's own codes are in docs/CHAT.md.
+
+Error details (decided 2026-12-24):
+- With `ENVIRONMENT=dev` the message carries the exact cause after `": "` where the gateway knows one:
+  a token refused (the verification error's type, e.g. `the token is not valid: InvalidSignatureError`),
+  the chat backend timing out (`chat backend timed out`) or raising (its error type). In prod (the
+  default) only the fixed text. Never tokens or frame contents.
+- `trace_id` (32 lowercase hex): the trace id of the frame being answered (its span, R10.2; with tracing
+  off, the app's own `traceparent` when it sent one). Present on errors sent while handling a parsed
+  frame (token errors, `unknown_type`, `unavailable` from the backend);
+  left out when there is none: refusals before the frame is parsed (`rate_limited`, `frame_too_large`,
+  `bad_frame`), `auth_timeout`, and closes from background loops (`replaced`, chat down).
 
 ### Close codes
 | Code | Why | Frame sent before |
