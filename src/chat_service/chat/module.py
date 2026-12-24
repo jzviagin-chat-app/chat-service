@@ -68,7 +68,8 @@ class ChatModule:
         self._now = now
 
     def available(self) -> bool:
-        """Can requests be served right now: Cassandra connected and not open (docs/CHAT.md §3).
+        """Can requests be served right now: Cassandra has a session and is not open
+        (docs/CHAT.md §3).
         Part of the chat backend interface the gateway uses (docs/GATEWAY.md §3)."""
         return self._available()
 

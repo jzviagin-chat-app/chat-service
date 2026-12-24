@@ -486,7 +486,7 @@ async def cassandra(cassandra_keyspace: str) -> AsyncIterator[CassandraManager]:
     manager.start()
 
     async def connected() -> bool:
-        return manager.connected
+        return manager.has_session
 
     await eventually(connected, wait=30)
     yield manager

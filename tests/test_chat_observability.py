@@ -12,7 +12,7 @@ from prometheus_client import REGISTRY
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import AuthUsers
 from chat_service.core.cassandra_manager import CassandraManager
-from tests.test_cassandra_manager import FakeConnection, started
+from tests.test_cassandra_manager import FakeSession, started
 from tests.test_chat_module import CALLER, OTHER, FakeStore, FakeUsers
 
 
@@ -32,7 +32,7 @@ async def test_the_user_check_and_cassandra_calls_are_spans() -> None:
     )
     users = AuthUsers(http, "http://auth.test", "pw", tracer)
     await users.status(OTHER)
-    manager: CassandraManager = await started(FakeConnection(), tracer=tracer)
+    manager: CassandraManager = await started(FakeSession(), tracer=tracer)
     await manager.execute("SELECT a FROM t WHERE k = ?", [1])
     await manager.execute_batch([("INSERT A ?", [1])])
     await manager.stop()

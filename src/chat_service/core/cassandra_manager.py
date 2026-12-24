@@ -4,7 +4,7 @@ Infrastructure only, like the RedisManager: it knows Cassandra, not tables, conv
 Others (chat/) call its generic API and decide for themselves what a failure means.
 
 It owns:
-  the connection     the driver's Cluster + Session, made in the background at startup and
+  the session        the driver's Cluster + Session, made in the background at startup and
                      retried every CASSANDRA_CONNECT_RETRY_SECONDS until it works (a new pod is
                      blocked by the NetworkPolicy for a few seconds). The pod never fails because
                      Cassandra is away.
@@ -67,7 +67,7 @@ class CassandraManagerError(Exception):
 
 
 class CassandraUnavailable(CassandraManagerError):
-    """The call was skipped: not connected yet, or the manager is open."""
+    """The call was skipped: no session yet, or the manager is open."""
 
 
 class CassandraCallFailed(CassandraManagerError):
@@ -83,8 +83,9 @@ class ResponseFutureLike(Protocol):
     ) -> None: ...
 
 
-class Connection(Protocol):
-    """A connected session. Only `execute_async` and `batch` are called on the event loop (they
+class Session(Protocol):
+    """A connected session (the driver's Cluster + Session). Only `execute_async` and `batch` are
+    called on the event loop (they
     return at once); `prepare` and `shutdown` block and are called in a worker thread."""
 
     def execute_async(
@@ -98,7 +99,7 @@ class Connection(Protocol):
     def shutdown(self) -> None: ...
 
 
-Connect = Callable[[], Connection]  # blocking: called in a worker thread
+Connect = Callable[[], Session]  # connects; blocking: called in a worker thread
 
 
 class CassandraManager:
@@ -122,9 +123,10 @@ class CassandraManager:
         self._tracer = tracer or trace.NoOpTracer()
         self.error_pause_seconds = 1.0  # shortened by the tests
 
-        self._connection: Connection | None = None
+        self._session: Session | None = None
         self._open = False
         self._failures_in_a_row = 0
+        self._probe_failure_logged = False  # one "probe failed" line per outage
         self._prepared: dict[str, Any] = {}
         self._state_listeners: list[StateListener] = []
         self._stopping = asyncio.Event()
@@ -135,9 +137,10 @@ class CassandraManager:
     # ---- state (plain reads) ----
 
     @property
-    def connected(self) -> bool:
-        """The first connection has succeeded (it stays true when Cassandra goes away later)."""
-        return self._connection is not None
+    def has_session(self) -> bool:
+        """The first connection succeeded: the manager has a session (it stays, also while
+        Cassandra is away: the driver reconnects it)."""
+        return self._session is not None
 
     @property
     def is_open(self) -> bool:
@@ -145,8 +148,8 @@ class CassandraManager:
 
     @property
     def available(self) -> bool:
-        """Calls are attempted: connected and not open."""
-        return self._connection is not None and not self._open
+        """Calls are attempted: has a session and not open."""
+        return self._session is not None and not self._open
 
     # ---- registering (plain def) ----
 
@@ -169,9 +172,9 @@ class CassandraManager:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            await asyncio.to_thread(connection.shutdown)
+        session, self._session = self._session, None
+        if session is not None:
+            await asyncio.to_thread(session.shutdown)
         self.driver_log_filter.uninstall()
 
     async def _connect_loop(self) -> None:
@@ -182,13 +185,13 @@ class CassandraManager:
         while not self._stopping.is_set():
             attempts += 1
             try:
-                connection = await asyncio.to_thread(self._connect)
+                session = await asyncio.to_thread(self._connect)
             except Exception as e:
                 if attempts == 1:
                     log.warning("waiting for cassandra", extra={"error": type(e).__name__})
                 await self._sleep(self._connect_retry)
                 continue
-            self._connection = connection
+            self._session = session
             log.info(
                 "cassandra: connected",
                 extra={"seconds": round(time.monotonic() - started, 1), "attempts": attempts},
@@ -209,11 +212,11 @@ class CassandraManager:
         with self._tracer.start_as_current_span(
             "cassandra.execute", kind=trace.SpanKind.CLIENT, attributes={"db.statement": cql}
         ):
-            connection = self._usable()
+            session = self._usable()
             try:
-                statement = await self._prepare(connection, cql)
+                statement = await self._prepare(session, cql)
                 rows = await self._wait(
-                    connection.execute_async(statement, list(params), self._call_timeout)
+                    session.execute_async(statement, list(params), self._call_timeout)
                 )
             except Exception as e:
                 self._record_failure("execute")
@@ -228,33 +231,32 @@ class CassandraManager:
             kind=trace.SpanKind.CLIENT,
             attributes={"db.statement": "; ".join(cql for cql, _ in statements)},
         ):
-            connection = self._usable()
+            session = self._usable()
             try:
                 prepared = [
-                    (await self._prepare(connection, cql), list(params))
-                    for cql, params in statements
+                    (await self._prepare(session, cql), list(params)) for cql, params in statements
                 ]
                 await self._wait(
-                    connection.execute_async(connection.batch(prepared), None, self._call_timeout)
+                    session.execute_async(session.batch(prepared), None, self._call_timeout)
                 )
             except Exception as e:
                 self._record_failure("batch")
                 raise CassandraCallFailed("batch") from e
             self._failures_in_a_row = 0
 
-    def _usable(self) -> Connection:
-        if self._connection is None or self._open:
-            raise CassandraUnavailable("not connected" if self._connection is None else "open")
-        return self._connection
+    def _usable(self) -> Session:
+        if self._session is None or self._open:
+            raise CassandraUnavailable("no session" if self._session is None else "open")
+        return self._session
 
-    async def _prepare(self, connection: Connection, cql: str) -> Any:
+    async def _prepare(self, session: Session, cql: str) -> Any:
         """The prepared statement for `cql`: prepared on first use (one round trip, blocking, so
         in a worker thread), then reused. Two callers racing may both prepare: harmless."""
         statement = self._prepared.get(cql)
         if statement is None:
             # The driver's prepare() waits up to 10 s (its own default); we wait the call timeout.
             async with asyncio.timeout(self._call_timeout):
-                statement = await asyncio.to_thread(connection.prepare, cql)
+                statement = await asyncio.to_thread(session.prepare, cql)
             self._prepared[cql] = statement
         return statement
 
@@ -311,6 +313,7 @@ class CassandraManager:
         self._failures_in_a_row = 0
         self._opened.clear()
         self.driver_log_filter.reset()  # the next outage's driver logs start fresh
+        self._probe_failure_logged = False
         log.info("cassandra: closed")
         self._notify_state(False, "recovered")
 
@@ -343,17 +346,22 @@ class CassandraManager:
     async def probe_round(self) -> None:
         """One probe (the tests call it directly): a failure opens the manager, a success while
         open closes it. Made also while open."""
-        connection = self._connection
-        if connection is None:
+        session = self._session
+        if session is None:
             return
         started = time.monotonic()
         try:
-            await self._wait(connection.execute_async(PROBE_CQL, None, self._call_timeout))
+            await self._wait(session.execute_async(PROBE_CQL, None, self._call_timeout))
         except Exception as e:
-            log.warning(
-                "cassandra probe failed",
-                extra={"error": type(e).__name__, "seconds": round(time.monotonic() - started, 3)},
-            )
+            if not self._probe_failure_logged:  # once per outage, not every second
+                self._probe_failure_logged = True
+                log.warning(
+                    "cassandra probe failed",
+                    extra={
+                        "error": type(e).__name__,
+                        "seconds": round(time.monotonic() - started, 3),
+                    },
+                )
             self._set_open("probe_failed")
             return
         self._failures_in_a_row = 0
@@ -370,7 +378,7 @@ def connect_driver(
     username: str | None,
     password: str | None,
     timeout_seconds: float,
-) -> Connection:
+) -> Session:
     """Connect with cassandra-driver (blocking: call it in a worker thread). Consistency
     LOCAL_QUORUM, serial LOCAL_SERIAL (LWTs), rows as dicts, the libev reactor."""
     profile = ExecutionProfile(
@@ -405,7 +413,7 @@ def connect_driver(
     except BaseException:
         cluster.shutdown()  # a failed attempt must not leave the driver's threads behind
         raise
-    return _DriverConnection(cluster, session)
+    return _DriverSession(cluster, session)
 
 
 class JitteredReconnectionPolicy(ReconnectionPolicy):  # type: ignore[misc]
@@ -423,7 +431,7 @@ class JitteredReconnectionPolicy(ReconnectionPolicy):  # type: ignore[misc]
             yield random.uniform(self.low, self.high)  # noqa: S311 (timing, not security)
 
 
-class _DriverConnection:
+class _DriverSession:
     def __init__(self, cluster: Any, session: Any) -> None:
         self._cluster = cluster
         self._session = session

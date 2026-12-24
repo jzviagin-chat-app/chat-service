@@ -1,5 +1,5 @@
 """CassandraManager (core/cassandra_manager.py, docs/CHAT.md C1): the first connection in the
-background, calls, open/closed, the probe. With a fake driver connection whose results arrive from
+background, calls, open/closed, the probe. With a fake driver session whose results arrive from
 another thread, like the real driver's; the last tests use a real Cassandra (TEST_CASSANDRA_HOSTS)
 """
 
@@ -43,7 +43,7 @@ class FakeFuture:
 HANG = object()  # the driver never calls back
 
 
-class FakeConnection:
+class FakeSession:
     def __init__(self) -> None:
         self.executed: list[tuple[Any, Sequence[Any] | None]] = []
         self.prepared: list[str] = []
@@ -86,10 +86,10 @@ def make_manager(connect: Callable[[], Any], **overrides: Any) -> CassandraManag
     return CassandraManager(connect, **options)
 
 
-async def started(connection: FakeConnection, **overrides: Any) -> CassandraManager:
-    manager = make_manager(lambda: connection, **overrides)
+async def started(session: FakeSession, **overrides: Any) -> CassandraManager:
+    manager = make_manager(lambda: session, **overrides)
     manager.start()
-    await eventually(lambda: _true(manager.connected))
+    await eventually(lambda: _true(manager.has_session))
     return manager
 
 
@@ -98,84 +98,84 @@ async def _true(value: bool) -> bool:
 
 
 @pytest.fixture
-def connection() -> FakeConnection:
-    return FakeConnection()
+def session() -> FakeSession:
+    return FakeSession()
 
 
 # ---- the first connection (C1.1) ----
 
 
 async def test_calls_are_skipped_before_the_first_connection() -> None:
-    manager = make_manager(lambda: FakeConnection(), connect_retry_seconds=3600)
-    assert not manager.connected and not manager.available
+    manager = make_manager(lambda: FakeSession(), connect_retry_seconds=3600)
+    assert not manager.has_session and not manager.available
     with pytest.raises(CassandraUnavailable):
         await manager.execute("SELECT 1")
 
 
 async def test_start_returns_at_once_and_connects_in_the_background() -> None:
     attempts = 0
-    connection = FakeConnection()
+    session = FakeSession()
 
-    def connect() -> FakeConnection:
+    def connect() -> FakeSession:
         nonlocal attempts
         attempts += 1
         if attempts < 3:  # the NetworkPolicy delay: refused at first
             raise ConnectionRefusedError("not yet")
-        return connection
+        return session
 
     manager = make_manager(connect)
     manager.start()
-    assert not manager.connected
-    await eventually(lambda: _true(manager.connected))
+    assert not manager.has_session
+    await eventually(lambda: _true(manager.has_session))
     assert attempts == 3
     assert manager.available
     await manager.stop()
-    assert connection.shut_down
+    assert session.shut_down
 
 
 async def test_a_missing_cassandra_never_crashes_anything() -> None:
-    def connect() -> FakeConnection:
+    def connect() -> FakeSession:
         raise ConnectionRefusedError("no Cassandra")
 
     manager = make_manager(connect)
     manager.start()
     await asyncio.sleep(0.1)  # many attempts, all failed
-    assert not manager.connected
+    assert not manager.has_session
     await manager.stop()  # stops cleanly
 
 
 # ---- calls (C1.2) ----
 
 
-async def test_execute_returns_the_rows(connection: FakeConnection) -> None:
-    manager = await started(connection)
-    connection.rows = [{"user_id": uuid.UUID(int=1)}]
+async def test_execute_returns_the_rows(session: FakeSession) -> None:
+    manager = await started(session)
+    session.rows = [{"user_id": uuid.UUID(int=1)}]
     assert await manager.execute("SELECT user_id FROM t WHERE k = ?", [7]) == [
         {"user_id": uuid.UUID(int=1)}
     ]
-    assert connection.executed == [(("prepared", "SELECT user_id FROM t WHERE k = ?"), [7])]
+    assert session.executed == [(("prepared", "SELECT user_id FROM t WHERE k = ?"), [7])]
     await manager.stop()
 
 
-async def test_a_statement_is_prepared_once(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_a_statement_is_prepared_once(session: FakeSession) -> None:
+    manager = await started(session)
     for _ in range(3):
         await manager.execute("SELECT a FROM t WHERE k = ?", [1])
-    assert connection.prepared == ["SELECT a FROM t WHERE k = ?"]
+    assert session.prepared == ["SELECT a FROM t WHERE k = ?"]
     await manager.stop()
 
 
-async def test_no_rows(connection: FakeConnection) -> None:
-    manager = await started(connection)
-    connection.rows = None  # what the driver gives for a write
+async def test_no_rows(session: FakeSession) -> None:
+    manager = await started(session)
+    session.rows = None  # what the driver gives for a write
     assert await manager.execute("INSERT INTO t (k) VALUES (?)", [1]) == []
     await manager.stop()
 
 
-async def test_a_batch(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_a_batch(session: FakeSession) -> None:
+    manager = await started(session)
     await manager.execute_batch([("INSERT A ?", [1]), ("INSERT B ?", [2])])
-    [(statement, params)] = connection.executed
+    [(statement, params)] = session.executed
     assert statement == (
         "batch",
         [(("prepared", "INSERT A ?"), [1]), (("prepared", "INSERT B ?"), [2])],
@@ -184,9 +184,9 @@ async def test_a_batch(connection: FakeConnection) -> None:
     await manager.stop()
 
 
-async def test_a_failed_call_raises_call_failed(connection: FakeConnection) -> None:
-    manager = await started(connection)
-    connection.error = RuntimeError("write timeout")
+async def test_a_failed_call_raises_call_failed(session: FakeSession) -> None:
+    manager = await started(session)
+    session.error = RuntimeError("write timeout")
     with pytest.raises(CassandraCallFailed):
         await manager.execute("SELECT 1")
     with pytest.raises(CassandraCallFailed):
@@ -195,9 +195,9 @@ async def test_a_failed_call_raises_call_failed(connection: FakeConnection) -> N
     await manager.stop()
 
 
-async def test_a_driver_that_never_answers_times_out(connection: FakeConnection) -> None:
-    manager = await started(connection, call_timeout_seconds=0.05)
-    connection.hang = True
+async def test_a_driver_that_never_answers_times_out(session: FakeSession) -> None:
+    manager = await started(session, call_timeout_seconds=0.05)
+    session.hang = True
     with pytest.raises(CassandraCallFailed):
         await manager.execute("SELECT 1")
     await manager.stop()
@@ -206,59 +206,81 @@ async def test_a_driver_that_never_answers_times_out(connection: FakeConnection)
 # ---- open / closed (C1.3, C1.4) ----
 
 
-async def test_three_failures_in_a_row_open_it(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_three_failures_in_a_row_open_it(session: FakeSession) -> None:
+    manager = await started(session)
     changes: list[tuple[bool, str]] = []
     manager.on_state_changed(lambda is_open, reason: changes.append((is_open, reason)))
-    connection.error = RuntimeError("down")
+    session.error = RuntimeError("down")
     for _ in range(3):
         with pytest.raises(CassandraCallFailed):
             await manager.execute("SELECT 1")
     assert manager.is_open and not manager.available
-    assert manager.connected  # still: health stays ok (docs/CHAT.md §3)
+    assert manager.has_session  # still: health stays ok (docs/CHAT.md §3)
     assert changes == [(True, "failures")]
-    calls = len(connection.executed)
+    calls = len(session.executed)
     with pytest.raises(CassandraUnavailable):  # skipped at once, Cassandra not touched
         await manager.execute("SELECT 1")
-    assert len(connection.executed) == calls
+    assert len(session.executed) == calls
     await manager.stop()
 
 
-async def test_a_success_resets_the_count(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_a_success_resets_the_count(session: FakeSession) -> None:
+    manager = await started(session)
     for _ in range(2):
-        connection.error = RuntimeError("down")
+        session.error = RuntimeError("down")
         for _ in range(2):
             with pytest.raises(CassandraCallFailed):
                 await manager.execute("SELECT 1")
-        connection.error = None
+        session.error = None
         await manager.execute("SELECT 1")
     assert not manager.is_open
     await manager.stop()
 
 
-async def test_a_failed_probe_opens_it_and_a_good_one_closes_it(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_a_failed_probe_opens_it_and_a_good_one_closes_it(session: FakeSession) -> None:
+    manager = await started(session)
     changes: list[tuple[bool, str]] = []
     manager.on_state_changed(lambda is_open, reason: changes.append((is_open, reason)))
-    connection.probe_error = RuntimeError("no host available")
+    session.probe_error = RuntimeError("no host available")
     await manager.probe_round()
     assert manager.is_open
     await manager.probe_round()  # still failing: stays open
-    connection.probe_error = None
+    session.probe_error = None
     await manager.probe_round()
     assert not manager.is_open and manager.available
     assert changes == [(True, "probe_failed"), (False, "recovered")]
     await manager.stop()
 
 
-async def test_only_the_probe_closes_it(connection: FakeConnection) -> None:
-    manager = await started(connection)
-    connection.error = RuntimeError("down")
+async def test_a_failed_probe_is_logged_once_per_outage(
+    session: FakeSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    manager = await started(session)
+    caplog.set_level(logging.WARNING, logger="chat_service.core.cassandra_manager")
+
+    def probe_lines() -> int:
+        return len([r for r in caplog.records if r.getMessage() == "cassandra probe failed"])
+
+    session.probe_error = RuntimeError("no host available")
+    for _ in range(5):
+        await manager.probe_round()
+    assert probe_lines() == 1  # not once a second for the whole outage
+    session.probe_error = None
+    await manager.probe_round()  # recovered: the next outage logs again
+    session.probe_error = RuntimeError("no host available")
+    await manager.probe_round()
+    await manager.probe_round()
+    assert probe_lines() == 2
+    await manager.stop()
+
+
+async def test_only_the_probe_closes_it(session: FakeSession) -> None:
+    manager = await started(session)
+    session.error = RuntimeError("down")
     for _ in range(3):
         with pytest.raises(CassandraCallFailed):
             await manager.execute("SELECT 1")
-    connection.error = None
+    session.error = None
     await asyncio.sleep(0.05)
     assert manager.is_open  # calls are skipped, nothing else closes it
     await manager.probe_round()
@@ -267,19 +289,19 @@ async def test_only_the_probe_closes_it(connection: FakeConnection) -> None:
     await manager.stop()
 
 
-async def test_the_probe_loop_runs_on_its_own(connection: FakeConnection) -> None:
+async def test_the_probe_loop_runs_on_its_own(session: FakeSession) -> None:
     manager = await started(
-        connection, probe_interval_seconds=0.02, outage_probe_interval_seconds=0.02
+        session, probe_interval_seconds=0.02, outage_probe_interval_seconds=0.02
     )
-    connection.probe_error = RuntimeError("down")
+    session.probe_error = RuntimeError("down")
     await eventually(lambda: _true(manager.is_open))
-    connection.probe_error = None
+    session.probe_error = None
     await eventually(lambda: _true(not manager.is_open))
     await manager.stop()
 
 
-async def test_a_listener_that_raises_is_skipped(connection: FakeConnection) -> None:
-    manager = await started(connection)
+async def test_a_listener_that_raises_is_skipped(session: FakeSession) -> None:
+    manager = await started(session)
     seen: list[bool] = []
 
     def broken(is_open: bool, reason: str) -> None:
@@ -287,7 +309,7 @@ async def test_a_listener_that_raises_is_skipped(connection: FakeConnection) -> 
 
     manager.on_state_changed(broken)
     manager.on_state_changed(lambda is_open, reason: seen.append(is_open))
-    connection.probe_error = RuntimeError("down")
+    session.probe_error = RuntimeError("down")
     await manager.probe_round()
     assert seen == [True]
     await manager.stop()
@@ -326,14 +348,14 @@ def test_the_libev_reactor_loads() -> None:
     assert DefaultConnection is LibevConnection  # the driver's wheel includes libev
 
 
-async def test_a_slow_prepare_times_out(connection: FakeConnection) -> None:
-    manager = await started(connection, call_timeout_seconds=0.05)
+async def test_a_slow_prepare_times_out(session: FakeSession) -> None:
+    manager = await started(session, call_timeout_seconds=0.05)
 
     def slow_prepare(cql: str) -> Any:
         time.sleep(0.3)  # in the worker thread, as the driver's blocking prepare()
         return ("prepared", cql)
 
-    connection.prepare = slow_prepare  # type: ignore[method-assign]
+    session.prepare = slow_prepare  # type: ignore[method-assign]
     with pytest.raises(CassandraCallFailed):
         await manager.execute("SELECT 1")
     await manager.stop()
@@ -346,19 +368,19 @@ async def test_startup_logs_once_on_failure_and_once_on_success(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     attempts = 0
-    connection = FakeConnection()
+    session = FakeSession()
 
-    def connect() -> FakeConnection:
+    def connect() -> FakeSession:
         nonlocal attempts
         attempts += 1
         if attempts < 4:
             raise ConnectionRefusedError("not yet")
-        return connection
+        return session
 
     caplog.set_level(logging.INFO, logger="chat_service.core.cassandra_manager")
     manager = make_manager(connect)
     manager.start()
-    await eventually(lambda: _true(manager.connected))
+    await eventually(lambda: _true(manager.has_session))
     await manager.stop()
     lines = [r for r in caplog.records if r.name == "chat_service.core.cassandra_manager"]
     assert [r.getMessage() for r in lines] == ["waiting for cassandra", "cassandra: connected"]
@@ -368,17 +390,17 @@ async def test_startup_logs_once_on_failure_and_once_on_success(
 
 
 async def test_the_driver_logs_are_de_duplicated_and_reset_on_recovery(
-    connection: FakeConnection, caplog: pytest.LogCaptureFixture
+    session: FakeSession, caplog: pytest.LogCaptureFixture
 ) -> None:
     driver = logging.getLogger("cassandra.cluster")
-    manager = await started(connection)
+    manager = await started(session)
     caplog.set_level(logging.WARNING, logger="cassandra")
     for _ in range(5):
         driver.warning("Error attempting to reconnect to %s", "10.0.0.1")
     assert len([r for r in caplog.records if r.name == "cassandra.cluster"]) == 1
-    connection.probe_error = RuntimeError("down")
+    session.probe_error = RuntimeError("down")
     await manager.probe_round()  # open
-    connection.probe_error = None
+    session.probe_error = None
     await manager.probe_round()  # closed: the filter starts fresh
     driver.warning("Error attempting to reconnect to %s", "10.0.0.1")
     assert len([r for r in caplog.records if r.name == "cassandra.cluster"]) == 2
