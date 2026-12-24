@@ -21,6 +21,7 @@ from chat_service.core.logging import JsonFormatter
 from tests.conftest import (
     Connect,
     FakeAuth,
+    FakeBackend,
     StartServer,
     assert_open,
     auth_frame,
@@ -159,7 +160,7 @@ async def test_a_frame_is_one_span_continuing_the_apps_trace(
         envelopes.append(envelope)
         return []
 
-    server.gateway.handler = chat
+    server.gateway.backend = FakeBackend(chat)
     device = await connect_device(server)
     spans.clear()
     await send(device.ws, {"type": "send", "ref": 1, "traceparent": TRACEPARENT})

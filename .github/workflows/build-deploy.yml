@@ -20,7 +20,7 @@ jobs:
       packages: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-    # A throwaway Redis for the tests (same version as the cluster).
+    # A throwaway Redis and Cassandra for the tests (same versions as the cluster).
     services:
       redis:
         image: redis:7.4-alpine
@@ -31,6 +31,18 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
+      cassandra:
+        image: cassandra:5.0.9
+        env:
+          MAX_HEAP_SIZE: 1G
+          HEAP_NEWSIZE: 200M
+        ports:
+          - 9042:9042
+        options: >-
+          --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
 
@@ -46,10 +58,11 @@ jobs:
         run: uv run ruff format --check .
       - name: Type check
         run: uv run mypy
-      - name: Tests (the gateway's against the Redis service)
+      - name: Tests (against the Redis and Cassandra services)
         run: uv run pytest -rs
         env:
           TEST_REDIS_URL: redis://localhost:6379/15
+          TEST_CASSANDRA_HOSTS: 127.0.0.1
 
       - name: Compute image tag
         id: meta

@@ -25,7 +25,8 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 |---|---|
 | `{"type":"auth","token":"<access token>","protocol":1}` | First frame (within 5 s), and again before the token expires (renewal) |
 | `{"type":"ping"}` | Answered with `{"type":"pong"}` |
-| anything else, e.g. `{"type":"send",...}` | Forwarded to chat (§3) |
+| `{"type":"send",...}`, `{"type":"create_conversation",...}` | Requests, forwarded to chat (R7, §3; docs/CHAT.md) |
+| any other type | With a `ref`: `error unknown_type`; without: ignored (R7.5) |
 
 ### Gateway → app
 | Frame | Meaning |
@@ -36,19 +37,33 @@ A frame may carry `ref` (any JSON value, chosen by the app) to match an answer t
 | `{"type":"upgrade_required","min_protocol":1}` | Unsupported `protocol`; closes with 4005 |
 | `{"type":"resync"}` | Live pushes may have been missed (after a Redis outage): sync from the cursor |
 | `{"type":"pong"}` | Answer to `ping` |
-| `{"type":"error","error":"<code>"[,"ref":...]}` | See the codes below |
-| frames from chat | Whatever the chat module answers (§3) |
+| `{"type":"error","error":"<code>","message":"<text>"[,"ref":...][,"trace_id":...]}` | See the codes below |
+| frames from chat | Whatever the chat module answers (§3): `result` / `error` with the request's `ref` (docs/CHAT.md §1) |
 
-Error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
-`rate_limited`, `frame_too_large`, `bad_frame`. `ref` is added only to `unavailable` answers for a
-frame that had one.
+Gateway error codes: `auth_timeout`, `invalid_token`, `token_expired`, `unavailable`, `replaced`,
+`rate_limited`, `frame_too_large`, `bad_frame`, `unknown_type`. Every error frame carries a short
+`message` (debug text, one fixed text per code, `protocol.MESSAGES`; decided 2026-12-23): apps branch on
+`error`, never on `message`. `ref` is added only to `unavailable` and `unknown_type` answers for a
+frame that had one. The chat module's own codes are in docs/CHAT.md.
+
+Error details (decided 2026-12-24):
+- With `ENVIRONMENT=dev` the message carries the exact cause after `": "` where the gateway knows one:
+  a token refused (the verification error's type, e.g. `the token is not valid: InvalidSignatureError`),
+  the chat backend timing out (`chat backend timed out`) or raising (its error type). In prod (the
+  default) only the fixed text. Never tokens or frame contents.
+- `trace_id` (32 lowercase hex): the trace id of the frame being answered (its span, R10.2; with tracing
+  off, the app's own `traceparent` when it sent one). Present on errors sent while handling a parsed
+  frame (token errors, `unknown_type`, `unavailable` from the backend);
+  left out when there is none: refusals before the frame is parsed (`rate_limited`, `frame_too_large`,
+  `bad_frame`), `auth_timeout`, and closes from timers and background loops (`token_expired`
+  after the renewal grace, `replaced`, chat down).
 
 ### Close codes
 | Code | Why | Frame sent before |
 |---|---|---|
 | 1012 | The pod is shutting down | none |
 | 1009 | A message above `MAX_FRAME_BYTES` + 1 KiB: uvicorn refuses it before reading it into memory (R6.2) | none |
-| 1013 | JWKS unreachable and no usable cached key; or too many unauthenticated sockets on this pod | `error unavailable` (JWKS only) |
+| 1013 | JWKS unreachable and no usable cached key; or too many unauthenticated sockets on this pod; or chat unavailable for `CHAT_UNAVAILABLE_GRACE_SECONDS` (R7.6) | `error unavailable` (JWKS and chat only) |
 | 4001 | No `auth` within 5 s | `error auth_timeout` |
 | 4002 | Bad or unknown token; renewal for another device | `error invalid_token` |
 | 4003 | Token expired (at connect, or no renewal within the grace) | `error token_expired` |
@@ -62,8 +77,9 @@ frame that had one.
 ## 2. Requirements
 
 ### R1. Connect and auth
-1. The socket is accepted. If this pod already has `MAX_UNAUTHENTICATED` (1000) sockets that have not
-   authenticated yet, the new one is closed at once with 1013.
+1. The socket is accepted. While chat is down (R7.6) it is closed at once with `error unavailable` and
+   1013. If this pod already has `MAX_UNAUTHENTICATED` (1000) sockets that have not authenticated yet,
+   the new one is closed at once with 1013.
 2. The app must send an `auth` frame within `AUTH_TIMEOUT_SECONDS` (5). Otherwise: `error auth_timeout`,
    close 4001.
 3. Before auth, frames of any other type are ignored (the timer keeps running). Limits (R6) apply.
@@ -174,17 +190,39 @@ accepted, unless the local list knows the device.
    older `websockets` implementation; set so a switch can't allow 32 queued messages again).
 3. Binary frames, invalid JSON, a JSON value that isn't an object, or no string `type`:
    `error bad_frame`, frame dropped; the socket stays open.
-4. Checks run in this order: rate limit, size, JSON, then expiry, revoked, type.
+4. Checks run in this order: rate limit, size, JSON, then expiry, revoked, type (`auth`, `ping`, then
+   an unknown type, R7.5), then the token rules (`auth_required`, outage age, R3, R8).
 
 ### R7. Forwarding to chat
-1. Every frame except `auth` and `ping` that passes the checks is passed to the handler that `main.py`
-   gave the gateway, as the envelope of §3. The handler returns a list of frames, sent back in order.
-2. One frame at a time per device: the next frame is not read until the handler answered.
-3. Handler timeout `HANDLER_TIMEOUT_SECONDS` (10), or the handler raises: `error unavailable` (+ `ref`).
+1. Every frame of a chat type (5.) that passes the checks is passed to the chat backend that `main.py`
+   gave the gateway (`handle`, §3), as the envelope of §3. It returns a list of frames, sent back in
+   order.
+2. One frame at a time per device: the next frame is not read until the backend answered.
+3. Backend timeout `HANDLER_TIMEOUT_SECONDS` (10), or it raises: `error unavailable` (+ `ref`).
    A raised error is logged with its type and the traceback's file:line locations only, never its
    message or variables (they could quote the frame).
    The socket stays open.
-4. `/healthz` answers 503 while the chat module reports unhealthy.
+4. Health (decided 2026-12-23): `/livez` (liveness and startup probes) always answers 200 once the
+   app has started (the app answers nothing before startup is done, R9.1); it never depends on chat,
+   Redis or Cassandra. `/healthz` (readiness only) answers 200 when startup is done and chat is
+   available (`available()`, §3), else 503, at once (also during a blip shorter than 6.).
+5. **Requests** (ARCHITECTURE.md §5.6): the gateway keeps the set of frame types it forwards to chat:
+   `send`, `create_conversation`. A frame of any other type (not `auth` or `ping`) is not forwarded:
+   with a `ref` it gets `{"type":"error","ref":…,"error":"unknown_type","message":"unknown frame type"}`,
+   without one it is ignored (no answer). Both are counted as refused (`unknown_type`). This check comes
+   before the token rules (an unknown type never needs a token: no `auth_required` for it). Adding a type
+   here is how a new chat operation is opened to the app.
+6. **Chat down (decided 2026-12-23).** The gateway checks the backend's `available()` every
+   `CHAT_CHECK_INTERVAL_SECONDS` (1). Chat unavailable for `CHAT_UNAVAILABLE_GRACE_SECONDS` (10) in a row
+   = **chat down**: every socket of the pod (authenticated or not) gets `error unavailable` and close
+   1013 (sent in tasks of their own, R2.5), and new sockets are refused right after they are accepted,
+   before `auth`, the same way (the clearest point: nothing is verified or registered for a socket that
+   can't be served; the app reconnects later, and the readiness probe has already sent new connections
+   to other pods). Chat available again (one check): chat down ends, sockets are accepted again. A
+   shorter blip closes nothing: requests get `unavailable` from the backend meanwhile. Logged once per
+   transition (`chat down`, with `closed_sockets`; `chat up`); metrics R10.1. Independent of Redis
+   outage mode (R8), which is unchanged. Why: a socket that can't send or create anything is useless;
+   closed, the app reconnects to a pod (or a moment) where chat works.
 
 ### R8. Redis outage mode (decided 2026-12-16; refactored and marker rule changed 2026-12-18)
 Every Redis call goes through one `RedisManager` (`core/redis_manager.py`): generic infrastructure that
@@ -264,11 +302,12 @@ the manager opens** (and only then).
    the local revoked list answered), `gateway_revoked_cached` (gauge: entries in the local list),
    `gateway_revoked_scan_seconds` (histogram: duration of completed revoked scans),
    `gateway_refused_frames_total{reason}` (`rate_limited`, `frame_too_large`, `bad_frame`,
-   `auth_required`), `gateway_redis_outage` (0/1: outage mode, R8),
+   `auth_required`, `unknown_type`), `gateway_redis_outage` (0/1: outage mode, R8),
    `gateway_breaker_openings_total{trigger}` (outage mode starts, by the RedisManager's reason:
    `connection`, `failures`, `probe_lost`; only the first of an outage counts),
    `gateway_jwks_fetches_total{outcome}` (`ok`,
-   `error`). Labels hold fixed values only.
+   `error`), `gateway_chat_down` (0/1: R7.6), `gateway_chat_downs_total` (chat-down starts; the closed
+   sockets are counted in `gateway_closes_total{code="1013"}`). Labels hold fixed values only.
 2. Tracing (only with `OTEL_EXPORTER_OTLP_ENDPOINT`): one span per parsed frame, named after its type
    (`frame` when the type isn't a short lowercase name), child of the frame's `traceparent` when that is
    valid W3C; the checks, Redis calls and the handler call run inside it, and the envelope carries the
@@ -279,9 +318,19 @@ the manager opens** (and only then).
 
 ---
 
-## 3. Gateway → chat: the envelope
+## 3. Gateway → chat: the chat backend and the envelope
 
-The gateway calls the handler with one dict per forwarded frame and awaits a list of frames:
+The gateway treats chat as a separate service already (decided 2026-12-23): it talks to it only
+through a **chat backend** (`gateway/backend.py`, `ChatBackend`):
+- `async handle(envelope) -> list[frame]`: one forwarded frame (below);
+- `available() -> bool`: can chat serve requests right now (a plain read, called every second; R7.4,
+  R7.6).
+
+`main.py` plugs in the in-pod chat module (its `available()`: the Cassandra manager is connected and
+not open, docs/CHAT.md §3). Later the backend becomes a network client to a separate chat service;
+the gateway code doesn't change then.
+
+The gateway calls `handle` with one dict per forwarded frame and awaits a list of frames:
 ```json
 {"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "frame": {"type": "send", "ref": 7, "...": "..."}}
 ```
@@ -289,10 +338,9 @@ The gateway calls the handler with one dict per forwarded frame and awaits a lis
 - `traceparent` is present when known (the frame's span, or the app's own when tracing is off).
 - The answer is a list of frames (dicts) to send to this socket, in order; `[]` = nothing to send.
 
-The chat module also exposes `healthy() -> bool` (used by `/healthz`).
+- `frame.type` is one of the chat types of R7.5.
 
-**Chat stub (until step 5):** a `send` frame gets `{"type":"error","error":"unavailable","ref":<ref>}`;
-every other type gets `[]`. `healthy()` is always true.
+What the chat module answers: docs/CHAT.md (until step 5, `send` gets `error unavailable`).
 
 ## 4. Redis (db 2, shared with auth-service)
 
@@ -311,7 +359,7 @@ Channel messages:
   Internal: no other service sends it.
 
 ## 5. Out of scope for now
-- `deliver` messages and the sync protocol (step 5), the real chat module.
+- `deliver` messages and the sync protocol (step 7), messages (steps 5–6).
 - Presence and typing events.
 
 ## 6. Keepalive (decided 2026-12-16)

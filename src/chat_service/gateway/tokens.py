@@ -44,11 +44,14 @@ class Claims:
 
 class TokenRejected(Exception):
     """The token can't be used. `kind` picks the answer to the app:
-    invalid -> 4002, expired -> 4003, unavailable (JWKS unreachable, key unknown) -> 1013."""
+    invalid -> 4002, expired -> 4003, unavailable (JWKS unreachable, key unknown) -> 1013.
+    `detail` says why (an error type or a short fixed text, never the token): dev messages only
+    (docs/GATEWAY.md §1, error details)."""
 
-    def __init__(self, kind: Literal["invalid", "expired", "unavailable"]) -> None:
+    def __init__(self, kind: Literal["invalid", "expired", "unavailable"], detail: str) -> None:
         super().__init__(kind)
         self.kind = kind
+        self.detail = detail
 
 
 class JwksUnavailable(Exception):
@@ -148,20 +151,20 @@ class TokenVerifier:
     async def verify(self, token: object) -> Claims:
         """The token's claims, or TokenRejected. Never logs the token."""
         if not isinstance(token, str) or not token:
-            raise TokenRejected("invalid")
+            raise TokenRejected("invalid", "no token")
         try:
             header = jwt.get_unverified_header(token)
-        except jwt.InvalidTokenError:
-            raise TokenRejected("invalid") from None
+        except jwt.InvalidTokenError as e:
+            raise TokenRejected("invalid", type(e).__name__) from None
         kid = header.get("kid")
         if header.get("alg") != ALGORITHM or not isinstance(kid, str):
-            raise TokenRejected("invalid")
+            raise TokenRejected("invalid", "wrong alg or no kid")
         try:
             key = await self._jwks.key(kid)
         except JwksUnavailable:
-            raise TokenRejected("unavailable") from None
+            raise TokenRejected("unavailable", "JWKS unreachable") from None
         if key is None:
-            raise TokenRejected("invalid")
+            raise TokenRejected("invalid", "unknown kid")
         try:
             claims = jwt.decode(
                 token,
@@ -177,7 +180,7 @@ class TokenVerifier:
                 issued_at=int(claims["iat"]),
                 expires_at=int(claims["exp"]),
             )
-        except jwt.ExpiredSignatureError:
-            raise TokenRejected("expired") from None
-        except jwt.InvalidTokenError, ValueError, TypeError, AttributeError:
-            raise TokenRejected("invalid") from None
+        except jwt.ExpiredSignatureError as e:
+            raise TokenRejected("expired", type(e).__name__) from None
+        except (jwt.InvalidTokenError, ValueError, TypeError, AttributeError) as e:
+            raise TokenRejected("invalid", type(e).__name__) from None

@@ -1,4 +1,4 @@
-"""Settings (config.py): defaults, env vars, the required SHARED_REDIS_URL."""
+"""Settings (config.py): defaults, env vars, the required SHARED_REDIS_URL, INTERNAL_API_TOKEN."""
 
 import socket
 
@@ -27,6 +27,16 @@ def test_defaults(settings_env: pytest.MonkeyPatch) -> None:
     assert s.redis_startup_timeout_seconds == 60
     assert (s.redis_timeout_seconds, s.breaker_failure_threshold) == (0.5, 3)
     assert (s.outage_heartbeat_interval_seconds, s.recovery_fast_heartbeat_seconds) == (3, 30)
+    # Cassandra and auth-service's internal API (docs/CHAT.md).
+    assert s.cassandra_host_list == ["cassandra.chat-db.svc.cluster.local"]
+    assert (s.cassandra_port, s.cassandra_keyspace) == (9042, "chat")
+    assert (s.cassandra_username, s.cassandra_password) == (None, None)
+    assert (s.cassandra_timeout_seconds, s.cassandra_failure_threshold) == (2, 3)
+    assert s.cassandra_connect_retry_seconds == 2
+    assert s.cassandra_probe_interval_seconds == 10
+    assert s.cassandra_outage_probe_interval_seconds == 1
+    assert (s.chat_check_interval_seconds, s.chat_unavailable_grace_seconds) == (1, 10)
+    assert (s.auth_internal_url, s.auth_internal_timeout_seconds) == ("http://auth:8000", 2)
 
 
 def test_values_come_from_env_vars(settings_env: pytest.MonkeyPatch) -> None:
@@ -66,3 +76,40 @@ def test_the_revoked_scan_runs_more_often_than_the_keys_expire(
     settings_env.setenv("REVOKED_SCAN_INTERVAL_SECONDS", "1019")
     get_settings.cache_clear()
     assert get_settings().revoked_scan_interval_seconds == 1019
+
+
+def test_cassandra_settings(settings_env: pytest.MonkeyPatch) -> None:
+    settings_env.setenv("CASSANDRA_HOSTS", "10.0.0.1, 10.0.0.2,")
+    settings_env.setenv("CASSANDRA_USERNAME", "chat_app")
+    settings_env.setenv("CASSANDRA_PASSWORD", "pw-value")
+    s = get_settings()
+    assert s.cassandra_host_list == ["10.0.0.1", "10.0.0.2"]
+    assert s.cassandra_password is not None
+    assert s.cassandra_password.get_secret_value() == "pw-value"
+    assert "pw-value" not in repr(s)  # never printed
+
+
+@pytest.mark.parametrize("only", ["CASSANDRA_USERNAME", "CASSANDRA_PASSWORD"])
+def test_cassandra_user_and_password_go_together(
+    settings_env: pytest.MonkeyPatch, only: str
+) -> None:
+    settings_env.setenv(only, "value")
+    with pytest.raises(MissingSettings, match="CASSANDRA_USERNAME and CASSANDRA_PASSWORD"):
+        get_settings()
+
+
+@pytest.mark.parametrize("bad", ["", " , "])
+def test_cassandra_hosts_must_name_a_host(settings_env: pytest.MonkeyPatch, bad: str) -> None:
+    settings_env.setenv("CASSANDRA_HOSTS", bad)
+    with pytest.raises(MissingSettings, match="CASSANDRA_HOSTS"):
+        get_settings()
+
+
+@pytest.mark.parametrize("bad", [None, "", "   "])
+def test_internal_api_token_is_required(settings_env: pytest.MonkeyPatch, bad: str | None) -> None:
+    if bad is None:
+        settings_env.delenv("INTERNAL_API_TOKEN")
+    else:
+        settings_env.setenv("INTERNAL_API_TOKEN", bad)
+    with pytest.raises(MissingSettings, match="INTERNAL_API_TOKEN"):
+        get_settings()

@@ -1,7 +1,7 @@
 """One device's socket: authentication, the frame loop, renewal, expiry (docs/GATEWAY.md R1, R3-R7).
 
 Each socket is served by one coroutine (`run`), the FastAPI WebSocket route's task. It reads one
-frame, handles it completely (including waiting for the chat handler's answer), and only then reads
+frame, handles it completely (including waiting for the chat backend's answer), and only then reads
 the next: that is the "one frame at a time per device" rule. A few things happen outside that
 reading task, and may close the socket at any moment: the token-expiry and renewal timers (small
 tasks of their own), the heartbeat / revoked sweeps and the holder channel (gateway/hub.py, which
@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from starlette.types import Message
@@ -48,6 +49,12 @@ _TOKEN_FAILURES = {
     "expired": (Close.TOKEN_EXPIRED, Error.TOKEN_EXPIRED),
     "unavailable": (Close.TRY_AGAIN_LATER, Error.UNAVAILABLE),
 }
+
+
+def _current_trace_id() -> str | None:
+    """The current span's trace id as 32 lowercase hex, or None outside a valid span."""
+    context = trace.get_current_span().get_span_context()
+    return trace.format_trace_id(context.trace_id) if context.is_valid else None
 
 
 class DeviceSocket:
@@ -82,6 +89,14 @@ class DeviceSocket:
     async def run(self) -> None:
         """Serve the socket until it closes. Never raises for things the app did."""
         await self._ws.accept()
+        if self._gw.chat_down:  # R7.6: refused before auth, nothing verified or registered
+            await self.close(
+                Close.TRY_AGAIN_LATER,
+                protocol.error(Error.UNAVAILABLE),
+                reason="chat_unavailable",
+            )
+            self._count_close()
+            return
         if self._gw.unauthenticated >= self._settings.max_unauthenticated:
             await self.close(Close.TRY_AGAIN_LATER, reason="too_many_unauthenticated")
             self._count_close()
@@ -228,6 +243,19 @@ class DeviceSocket:
         REFUSED_FRAMES.labels(reason).inc()
         await self.send(protocol.error(error))
 
+    def _frame_error(
+        self, code: str, answering: dict[str, Any] | None = None, detail: str = ""
+    ) -> dict[str, Any]:
+        """An error about the frame being handled (inside its span): with the frame's trace id,
+        and in dev the cause appended to the message (docs/GATEWAY.md §1, error details). Errors
+        from background loops and refusals before parsing use protocol.error directly."""
+        return protocol.error(
+            code,
+            answering,
+            trace_id=_current_trace_id(),
+            detail=detail if self._settings.environment == "dev" else None,
+        )
+
     @contextmanager
     def _span(self, name: str, traceparent: object) -> Iterator[None]:
         """One span per frame (R10.2): a child of the app's trace when it sent a valid
@@ -275,7 +303,7 @@ class DeviceSocket:
             return await self._gw.verifier.verify(frame.get("token"))
         except TokenRejected as e:
             code, error = _TOKEN_FAILURES[e.kind]
-            await self.close(code, protocol.error(error), reason=error)
+            await self.close(code, self._frame_error(error, detail=e.detail), reason=error)
             return None
 
     async def _first_auth(self, frame: dict[str, Any]) -> bool:
@@ -337,6 +365,11 @@ class DeviceSocket:
         if kind == protocol.PING:
             await self.send(protocol.PONG_FRAME)
             return
+        if kind not in protocol.CHAT_TYPES:  # R7.5: before the token rules (no token needed)
+            REFUSED_FRAMES.labels("unknown_type").inc()
+            if "ref" in frame:
+                await self.send(self._frame_error(Error.UNKNOWN_TYPE, frame))
+            return
         if self.awaiting_renewal:
             REFUSED_FRAMES.labels("auth_required").inc()
             if not just_required:
@@ -361,17 +394,17 @@ class DeviceSocket:
             envelope["traceparent"] = carrier["traceparent"]
         try:
             async with asyncio.timeout(self._settings.handler_timeout_seconds):
-                replies = await self._gw.handler(envelope)
+                replies = await self._gw.backend.handle(envelope)
         except TimeoutError:
             log.warning("chat handler timed out", extra={"device_id": self.claims.device_id})
-            replies = [protocol.error(Error.UNAVAILABLE, frame)]
+            replies = [self._frame_error(Error.UNAVAILABLE, frame, "chat backend timed out")]
         except Exception as e:
             # Not log.exception: the exception's message could quote the frame.
             log.error(
                 "chat handler failed",
                 extra={"device_id": self.claims.device_id, **exception_summary(e)},
             )
-            replies = [protocol.error(Error.UNAVAILABLE, frame)]
+            replies = [self._frame_error(Error.UNAVAILABLE, frame, type(e).__name__)]
         for reply in replies:
             await self.send(reply)
 
@@ -391,7 +424,9 @@ class DeviceSocket:
             return
         if claims.device_id != self.claims.device_id:
             await self.close(
-                Close.INVALID_TOKEN, protocol.error(Error.INVALID_TOKEN), reason="other_device"
+                Close.INVALID_TOKEN,
+                self._frame_error(Error.INVALID_TOKEN, detail="a token of another device"),
+                reason="other_device",
             )
             return
         if await self._revoked(claims.device_id, "renewal"):

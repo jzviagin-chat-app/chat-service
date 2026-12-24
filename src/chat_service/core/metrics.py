@@ -39,7 +39,8 @@ REVOKED_HITS = Counter(
 )
 REFUSED_FRAMES = Counter(
     "gateway_refused_frames_total",
-    "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required)",
+    "Frames dropped, by reason (rate_limited, frame_too_large, bad_frame, auth_required, "
+    "unknown_type)",
     ["reason"],
 )
 REDIS_OUTAGE = Gauge("gateway_redis_outage", "1 while the gateway is in Redis outage mode")
@@ -55,6 +56,14 @@ REVOKED_SCAN_SECONDS = Histogram(
     "gateway_revoked_scan_seconds",
     "Duration of the completed SCANs of revoked:device:* keys",
     buckets=(0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30),
+)
+CHAT_DOWN = Gauge(
+    "gateway_chat_down", "1 while chat is down: sockets closed and refused (docs/GATEWAY.md R7.6)"
+)
+CHAT_DOWNS = Counter(
+    "gateway_chat_downs_total",
+    "Times chat went down (unavailable for CHAT_UNAVAILABLE_GRACE_SECONDS); the sockets closed "
+    'then are counted in gateway_closes_total{code="1013"}',
 )
 JWKS_FETCHES = Counter(
     "gateway_jwks_fetches_total",
@@ -91,3 +100,20 @@ class MetricsServer:
             self._thread.join()
 
         await asyncio.to_thread(shut_down)
+
+
+# ---- the chat module (docs/CHAT.md R4) ----
+CHAT_REQUESTS = Counter(
+    "chat_requests_total",
+    "Chat requests answered, by type (create_conversation, send) and outcome (ok, "
+    "invalid_request, unknown_user, unavailable)",
+    ["type", "outcome"],
+)
+CHAT_USER_CHECKS = Counter(
+    "chat_user_checks_total",
+    "auth-service user checks, by outcome (active, blocked, other, unknown, check_failed)",
+    ["outcome"],
+)
+CHAT_CASSANDRA_UNAVAILABLE = Gauge(
+    "chat_cassandra_unavailable", "1 while Cassandra can't be used (no session yet, or open)"
+)

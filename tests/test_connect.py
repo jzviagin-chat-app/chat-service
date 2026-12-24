@@ -18,6 +18,7 @@ from tests.conftest import (
     auth_frame,
     eventually,
     frames_until_closed,
+    gateway_error,
     needs_redis,
     recv,
     send,
@@ -49,7 +50,7 @@ async def test_no_auth_in_time_closes_4001(start_server: StartServer) -> None:
     server = await start_server(AUTH_TIMEOUT_SECONDS="0.3")
     async with connect(server.url) as ws:
         frames, code = await frames_until_closed(ws)
-    assert frames == [{"type": "error", "error": "auth_timeout"}]
+    assert frames == [gateway_error("auth_timeout")]
     assert code == 4001
 
 
@@ -75,7 +76,7 @@ async def test_the_auth_timer_keeps_running_while_other_frames_arrive(
             await send(ws, {"type": "ping"})
             await asyncio.sleep(0.05)
         frames, code = await frames_until_closed(ws)
-    assert frames == [{"type": "error", "error": "auth_timeout"}]
+    assert frames == [gateway_error("auth_timeout")]
     assert code == 4001
 
 
@@ -138,7 +139,7 @@ async def test_bad_tokens_close_4002(server: Server, fake_auth: FakeAuth, case: 
     async with connect(server.url) as ws:
         await send(ws, {"type": "auth", "token": token, "protocol": 1})
         frames, code = await frames_until_closed(ws)
-    assert frames == [{"type": "error", "error": "invalid_token"}]
+    assert frames == [gateway_error("invalid_token")]
     assert code == 4002
 
 
@@ -148,7 +149,7 @@ async def test_expired_token_closes_4003(start_server: StartServer, fake_auth: F
     async with connect(server.url) as ws:
         await send(ws, auth_frame(token))
         frames, code = await frames_until_closed(ws)
-    assert frames == [{"type": "error", "error": "token_expired"}]
+    assert frames == [gateway_error("token_expired")]
     assert code == 4003
 
 
@@ -167,7 +168,7 @@ async def test_jwks_unreachable_closes_1013(server: Server, fake_auth: FakeAuth)
     async with connect(server.url) as ws:
         await send(ws, auth_frame(fake_auth.token()))
         frames, code = await frames_until_closed(ws)
-    assert frames == [{"type": "error", "error": "unavailable"}]
+    assert frames == [gateway_error("unavailable")]
     assert code == 1013
 
 
@@ -214,7 +215,7 @@ async def test_same_device_again_replaces_the_old_socket(
     first = await connect_device(server)
     second = await connect_device(server, device_id=first.device_id)
     frames, code = await frames_until_closed(first.ws)
-    assert frames == [{"type": "error", "error": "replaced"}]
+    assert frames == [gateway_error("replaced")]
     assert code == 4006
     await asyncio.sleep(0.1)  # the old socket's cleanup has run
     # The old socket's cleanup must not delete the key the new socket owns.

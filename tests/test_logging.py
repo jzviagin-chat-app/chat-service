@@ -69,6 +69,7 @@ def test_health_check_access_lines_are_dropped(capsys: pytest.CaptureFixture[str
     setup_logging("INFO", "chat-service", "p")
     access = logging.getLogger("uvicorn.access")
     access.info('10.42.0.1 - "GET /healthz HTTP/1.1" 200')
+    access.info('10.42.0.1 - "GET /livez HTTP/1.1" 200')
     access.info('10.42.0.1 - "GET /ws HTTP/1.1" 101')
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1

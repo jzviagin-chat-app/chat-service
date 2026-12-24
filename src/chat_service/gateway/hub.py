@@ -12,6 +12,9 @@ outage mode.
   holder channel     gateway:<id>, through the RedisManager: close_device from auth-service (R2.4)
   outage mode        R8: on when the RedisManager opens; off when the manager is closed and a
                      heartbeat round rewrote every conn: key. Then every socket gets one `resync`.
+  chat watch         R7.6: every 1 s asks the chat backend available(); unavailable for 10 s in a
+                     row = chat down: every socket closed with 1013, new ones refused, until it is
+                     available again.
 
 Redis itself (open/closed, the pub/sub connection, the probe) is the RedisManager's
 (core/redis_manager.py); the hub only listens to it and calls it.
@@ -19,8 +22,8 @@ Redis itself (open/closed, the pub/sub connection, the probe) is the RedisManage
 The loops never wait on a phone: what they send to a socket (resync, signed_out, replaced) runs in
 a task of its own (`spawn`), dropped after BACKGROUND_SEND_TIMEOUT_SECONDS (R2.5).
 
-The chat module is reached only through `handler`, a function main.py passes in: envelope dict in,
-list of frame dicts out (docs/GATEWAY.md §3).
+Chat is reached only through `backend` (gateway/backend.py, docs/GATEWAY.md §3), which main.py
+passes in: `handle(envelope)` and `available()`.
 """
 
 import asyncio
@@ -40,6 +43,8 @@ from chat_service.config import Settings
 from chat_service.core.logging import exception_summary
 from chat_service.core.metrics import (
     BREAKER_OPENINGS,
+    CHAT_DOWN,
+    CHAT_DOWNS,
     OPEN_SOCKETS,
     REDIS_OUTAGE,
     REVOKED_HITS,
@@ -51,6 +56,7 @@ from chat_service.core.redis_manager import (
     RedisUnavailableAtStartup,
 )
 from chat_service.gateway import protocol
+from chat_service.gateway.backend import ChatBackend
 from chat_service.gateway.connection import DeviceSocket
 from chat_service.gateway.protocol import Close, Error
 from chat_service.gateway.registry import Heartbeat, Registry, Revoked, channel
@@ -61,9 +67,6 @@ log = logging.getLogger(__name__)
 
 _SPAN_NAME = re.compile(r"[a-z_]{1,32}")
 
-# The chat side: envelope in, frames to send back out (docs/GATEWAY.md §3).
-Handler = Callable[[dict[str, Any]], Awaitable[list[dict[str, Any]]]]
-
 
 class Gateway:
     def __init__(
@@ -71,13 +74,13 @@ class Gateway:
         settings: Settings,
         redis: RedisManager,
         verifier: TokenVerifier,
-        handler: Handler,
+        backend: ChatBackend,
         tracer: Tracer,
     ) -> None:
         self.settings = settings
         self.redis = redis
         self.verifier = verifier
-        self.handler = handler
+        self.backend = backend
         self.tracer = tracer
         self.gateway_id = settings.pod_name
         self.revoked = RevokedList()
@@ -95,6 +98,20 @@ class Gateway:
         self._outage_started = asyncio.Event()  # wakes the heartbeat loop up to switch to 3 s
         self.fast_heartbeat_until = 0.0  # monotonic time; the 30 s of 3 s rounds after recovery
         REDIS_OUTAGE.set(0)
+        self.started = False  # start() finished: sockets can be served
+        self._chat_down = False
+        self._chat_unavailable_since: float | None = None  # monotonic time
+        CHAT_DOWN.set(0)
+
+    @property
+    def chat_down(self) -> bool:
+        """R7.6: chat has been unavailable for CHAT_UNAVAILABLE_GRACE_SECONDS: sockets are closed
+        and refused."""
+        return self._chat_down
+
+    def ready(self) -> bool:
+        """Readiness (/healthz, R7.4): started and chat available right now."""
+        return self.started and self.backend.available()
 
     @property
     def outage(self) -> bool:
@@ -120,7 +137,9 @@ class Gateway:
             asyncio.create_task(
                 self._every(self.settings.revoked_scan_interval_seconds, self.revoked_scan_round)
             ),
+            asyncio.create_task(self._chat_watch_loop()),
         ]
+        self.started = True
 
     async def _first_scan(self) -> None:
         """Retried like the first Redis contact (new pods are blocked by the NetworkPolicy for a
@@ -277,6 +296,47 @@ class Gateway:
         began = time.monotonic()
         await self.registry.scan_revoked(lambda device_id: self._learned_revoked(device_id, "scan"))
         REVOKED_SCAN_SECONDS.observe(time.monotonic() - began)  # completed scans only
+
+    # ---- chat down (R7.6) ----
+
+    async def _chat_watch_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.settings.chat_check_interval_seconds)
+            try:
+                self.chat_round()
+            except Exception as e:
+                log.error("chat watch round failed", extra=exception_summary(e))
+
+    def chat_round(self) -> None:
+        """One check of the chat backend (the tests call it directly). Plain def: the closes run
+        in tasks of their own (spawn)."""
+        now = time.monotonic()
+        if self.backend.available():
+            self._chat_unavailable_since = None
+            if self._chat_down:
+                self._chat_down = False
+                CHAT_DOWN.set(0)
+                log.info("chat up: accepting sockets again")
+            return
+        if self._chat_unavailable_since is None:
+            self._chat_unavailable_since = now
+        grace = self.settings.chat_unavailable_grace_seconds
+        if self._chat_down or now - self._chat_unavailable_since < grace:
+            return
+        self._chat_down = True
+        CHAT_DOWN.set(1)
+        CHAT_DOWNS.inc()
+        sockets = [sock for sock in self._all if not sock.closing]
+        log.warning("chat down: closing sockets", extra={"closed_sockets": len(sockets)})
+        for sock in sockets:
+            self.spawn(
+                sock,
+                sock.close(
+                    Close.TRY_AGAIN_LATER,
+                    protocol.error(Error.UNAVAILABLE),
+                    reason="chat_unavailable",
+                ),
+            )
 
     # ---- outage mode (R8) ----
 
