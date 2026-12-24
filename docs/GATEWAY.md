@@ -55,7 +55,8 @@ Error details (decided 2026-12-24):
   off, the app's own `traceparent` when it sent one). Present on errors sent while handling a parsed
   frame (token errors, `unknown_type`, `unavailable` from the backend);
   left out when there is none: refusals before the frame is parsed (`rate_limited`, `frame_too_large`,
-  `bad_frame`), `auth_timeout`, and closes from background loops (`replaced`, chat down).
+  `bad_frame`), `auth_timeout`, and closes from timers and background loops (`token_expired`
+  after the renewal grace, `replaced`, chat down).
 
 ### Close codes
 | Code | Why | Frame sent before |

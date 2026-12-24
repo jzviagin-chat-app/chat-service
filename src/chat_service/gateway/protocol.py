@@ -58,12 +58,21 @@ MESSAGES = {
 }
 
 
-def error(code: str, answering: dict[str, Any] | None = None) -> dict[str, Any]:
-    """{"type":"error","error":code,"message":...}, plus the "ref" of the frame being answered,
-    if it had one."""
-    frame: dict[str, Any] = {"type": "error", "error": code, "message": MESSAGES[code]}
+def error(
+    code: str,
+    answering: dict[str, Any] | None = None,
+    *,
+    trace_id: str | None = None,
+    detail: str | None = None,
+) -> dict[str, Any]:
+    """{"type":"error","error":code,"message":...}, plus the "ref" of the frame being answered
+    (if it had one), its `trace_id`, and a `detail` appended to the message (dev only, §1)."""
+    message = f"{MESSAGES[code]}: {detail}" if detail else MESSAGES[code]
+    frame: dict[str, Any] = {"type": "error", "error": code, "message": message}
     if answering is not None and "ref" in answering:
         frame["ref"] = answering["ref"]
+    if trace_id:
+        frame["trace_id"] = trace_id
     return frame
 
 
