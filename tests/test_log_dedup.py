@@ -111,3 +111,51 @@ def test_install_covers_the_child_loggers() -> None:
     finally:
         f.uninstall()
     assert f not in child.filters
+
+
+def test_the_table_is_capped_dropping_passed_windows_first(clock: Clock) -> None:
+    f = RepeatFilter(clock=clock, max_messages=3)
+    f.filter(record("old"))
+    clock.now += 301  # "old"'s window has passed
+    f.filter(record("a"))
+    f.filter(record("b"))
+    assert f.filter(record("c"))  # full: "old" is forgotten, "a" and "b" stay
+    assert not f.filter(record("a"))
+    assert not f.filter(record("b"))
+
+
+def test_the_table_is_capped_dropping_the_oldest(clock: Clock) -> None:
+    f = RepeatFilter(clock=clock, max_messages=2)
+    f.filter(record("a"))
+    clock.now += 1
+    f.filter(record("b"))
+    clock.now += 1
+    assert f.filter(record("c"))  # full, no window passed: the oldest ("a") goes
+    assert not f.filter(record("b"))
+    assert not f.filter(record("c"))
+    assert f.filter(record("a"))  # forgotten: passes again
+
+
+def test_many_threads_at_once() -> None:
+    import threading
+
+    f = RepeatFilter(max_messages=50)
+    passed: list[bool] = []
+    lock = threading.Lock()
+
+    def log_many(thread: int) -> None:
+        for i in range(500):
+            result = f.filter(record(f"message {i % 100}"))
+            if result:
+                with lock:
+                    passed.append(result)
+        if thread == 0:
+            f.reset()
+
+    threads = [threading.Thread(target=log_many, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert passed  # no crash (e.g. "dictionary changed size during iteration")
+    assert len(f._seen) <= 50

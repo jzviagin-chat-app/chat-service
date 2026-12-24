@@ -12,17 +12,23 @@ A "message" is the logger's name plus the message template (`record.msg`, before
 are filled in), so "cannot reach %s" with different hosts counts as one message. Different
 messages never suppress each other. `reset()` forgets everything (e.g. when the outage is over).
 
+The driver logs from its own threads, so `filter` and `reset` take a lock. The table holds at most
+MAX_MESSAGES messages: when it is full, the ones whose window has passed are forgotten first (their
+next record would pass anyway), then the oldest.
+
 Install it on the loggers whose records it should see (`install`): a filter on a logger only sees
 records logged on that very logger, not on its children.
 """
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import override
 
 DEFAULT_WINDOW_SECONDS = 300.0  # 5 min
+MAX_MESSAGES = 1000
 
 
 @dataclass
@@ -36,19 +42,28 @@ class RepeatFilter(logging.Filter):
         self,
         window_seconds: float = DEFAULT_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        max_messages: int = MAX_MESSAGES,
     ) -> None:
         super().__init__()
         self._window = window_seconds
         self._clock = clock
+        self._max_messages = max_messages
+        self._lock = threading.Lock()
         self._seen: dict[tuple[str, str], _Seen] = {}
         self._installed_on: list[logging.Logger] = []
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
+        with self._lock:
+            return self._filter(record)
+
+    def _filter(self, record: logging.LogRecord) -> bool:
         key = (record.name, str(record.msg))
         now = self._clock()
         seen = self._seen.get(key)
         if seen is None:
+            if len(self._seen) >= self._max_messages:
+                self._make_room(now)
             self._seen[key] = _Seen(passed_at=now)
             return True
         if now - seen.passed_at < self._window:
@@ -61,9 +76,20 @@ class RepeatFilter(logging.Filter):
         self._seen[key] = _Seen(passed_at=now)
         return True
 
+    def _make_room(self, now: float) -> None:
+        """The table is full: forget the messages whose window has passed; if none has, the one
+        that passed longest ago."""
+        passed = [key for key, seen in self._seen.items() if now - seen.passed_at >= self._window]
+        for key in passed:
+            del self._seen[key]
+        if not passed:
+            oldest = min(self._seen, key=lambda key: self._seen[key].passed_at)
+            del self._seen[oldest]
+
     def reset(self) -> None:
         """Forget every message: the next record of each passes again."""
-        self._seen.clear()
+        with self._lock:
+            self._seen.clear()
 
     def install(self, prefix: str) -> None:
         """Add this filter to the logger `prefix` and every existing logger below it (e.g.
