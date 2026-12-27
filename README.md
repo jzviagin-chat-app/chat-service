@@ -45,7 +45,7 @@ src/chat_service/
   chat/            the chat module (docs/CHAT.md)
     module.py        the handler given to the gateway: requests -> result / error
     conversation_id.py  the 1:1 conversation id (permanent formula)
-    conversations.py Cassandra rows: conversation_seq, conversation_members, user_conversations
+    conversations.py Cassandra rows: conversations, conversation_members, user_conversations
     users.py         auth-service's internal user check
 tests/             pytest; conftest.py holds the shared fixtures (real uvicorn + Redis, fake
                    auth-service, Cassandra fixtures); cql/schema.cql = the chat tables we use

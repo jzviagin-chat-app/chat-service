@@ -4,11 +4,10 @@
 -- table we use, change it here too. Runs in the current keyspace (cqlsh -k <keyspace>, or the tests'
 -- own keyspace); safe to run again.
 
--- Last history number handed out per conversation; first_bucket = the first history month (YYYYMM).
-CREATE TABLE IF NOT EXISTS conversation_seq (
+-- One row per conversation.
+CREATE TABLE IF NOT EXISTS conversations (
   conv_id      uuid PRIMARY KEY,
-  last_seq     bigint,
-  first_bucket int
+  first_bucket int             -- first history month: reading back stops here
 );
 
 -- Chat list: "my conversations".

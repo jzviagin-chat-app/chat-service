@@ -1,5 +1,5 @@
 """Conversation rows in Cassandra (keyspace `chat`, chat-infra manual/cassandra-schema.yaml):
-`conversation_seq`, `conversation_members`, `user_conversations`. Every call goes through the
+`conversations`, `conversation_members`, `user_conversations`. Every call goes through the
 generic CassandraManager, which raises CassandraManagerError when Cassandra can't be used."""
 
 import uuid
@@ -9,10 +9,8 @@ from datetime import datetime
 from chat_service.core.cassandra_manager import CassandraManager
 
 _MEMBERS = "SELECT user_id FROM conversation_members WHERE conv_id = ?"
-# IF NOT EXISTS: an existing row keeps its last_seq and first_bucket (the numbering is never reset).
-_START_NUMBERING = (
-    "INSERT INTO conversation_seq (conv_id, last_seq, first_bucket) VALUES (?, 0, ?) IF NOT EXISTS"
-)
+# IF NOT EXISTS: an existing row keeps its first_bucket (where its history starts).
+_ADD_CONVERSATION = "INSERT INTO conversations (conv_id, first_bucket) VALUES (?, ?) IF NOT EXISTS"
 _ADD_MEMBER = (
     "INSERT INTO conversation_members (conv_id, user_id, role, joined_at) "
     "VALUES (?, ?, 'member', ?)"
@@ -43,9 +41,9 @@ class ConversationStore:
     async def create_direct(
         self, conv_id: uuid.UUID, users: Collection[uuid.UUID], now: datetime
     ) -> None:
-        """The numbering row (only if missing), then members + chat lists in one LOGGED batch.
+        """The conversation's row (only if missing), then members + chat lists in one LOGGED batch.
         `now` is UTC."""
-        await self._cassandra.execute(_START_NUMBERING, [conv_id, month_bucket(now)])
+        await self._cassandra.execute(_ADD_CONVERSATION, [conv_id, month_bucket(now)])
         statements: list[tuple[str, list[object]]] = []
         for user_id in users:
             statements.append((_ADD_MEMBER, [conv_id, user_id, now]))

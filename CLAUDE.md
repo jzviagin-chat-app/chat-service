@@ -18,7 +18,7 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   Requirements and the written schema (frames, close codes, envelope, Redis messages): `docs/GATEWAY.md`.
   Keep it in step with the code.
 - **Chat module** (`chat/`, phase 9 step 4): `create_conversation` (computed 1:1 `conv_id`, auth's user
-  check, `conversation_seq` / `conversation_members` / `user_conversations` in Cassandra); `send` still
+  check, `conversations` / `conversation_members` / `user_conversations` in Cassandra); `send` still
   → `unavailable`. All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
   `docs/CHAT.md`; keep it in step with the code. Next: step 5, `send` (PLAN.md §4, §5.1,
   `docs/CASSANDRA.md` in chat-infra; contracts in ARCHITECTURE.md §5.6).
@@ -69,8 +69,8 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   an outage), `/livez` always 200; `create_conversation` with a
   second registered user → `result {conv_id}` (= the formula, `tests/test_conversation_id.py`), rows in
   `docker compose exec cassandra cqlsh -k chat -e "SELECT * FROM conversation_members"` (also
-  `conversation_seq`: `last_seq` 0, `first_bucket` = this month; `user_conversations`); a repeat → same id,
-  no change (`last_seq` kept); self-chat → one member row; unknown / blocked user → `unknown_user`; bad
+  `conversations`: `first_bucket` = this month; `user_conversations`); a repeat → same id,
+  no change (`first_bucket` kept); self-chat → one member row; unknown / blocked user → `unknown_user`; bad
   `user_id` (also upper case / no hyphens) → `invalid_request`; auth down or wrong `INTERNAL_API_TOKEN` →
   `unavailable`; `docker compose stop cassandra` → `unavailable` at once (manager opens), `/healthz` 503,
   after 10 s every socket gets `error unavailable` + 1013 and new sockets are refused the same way (one
