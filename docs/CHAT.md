@@ -91,9 +91,9 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
      retries.
 
    A chat with yourself skips the check (the caller's token was just verified).
-4. `INSERT INTO conversation_seq (conv_id, last_seq, first_bucket) VALUES (?, 0, ?) IF NOT EXISTS`, with
-   `first_bucket` = the server's current UTC month as `YYYYMM` (e.g. `202612`). Never overwritten: an
-   existing row keeps its `last_seq` and `first_bucket` (a repeated create never resets the numbering).
+4. `INSERT INTO conversations (conv_id, first_bucket) VALUES (?, ?) IF NOT EXISTS`, with
+   `first_bucket` = the server's current UTC month as `YYYYMM` (e.g. `202612`): where the conversation's
+   history starts. Never overwritten: an existing row keeps its `first_bucket`.
 5. One LOGGED batch: `conversation_members` (`conv_id`, `user_id`, `role` = `'member'`, `joined_at` =
    now) and `user_conversations` (`user_id`, `conv_id`, `kind` = `'direct'`, `joined_at` = now; `title`
    left unset, so it reads as null) for both users; a chat with yourself writes one row in each.

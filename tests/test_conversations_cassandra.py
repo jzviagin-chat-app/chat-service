@@ -1,5 +1,5 @@
 """create_conversation against a real Cassandra (docs/CHAT.md R3.4-R3.7): the rows it writes, and
-that a repeat never resets the numbering. The last tests go through the whole service: a socket,
+that a repeat keeps the stored first_bucket. The last tests go through the whole service: a socket,
 the gateway, the chat module, Cassandra and a fake auth-service."""
 
 import uuid
@@ -59,8 +59,8 @@ async def rows(cassandra: CassandraManager, conv_id: uuid.UUID, *users: uuid.UUI
     members = await cassandra.execute(
         "SELECT user_id, role, joined_at FROM conversation_members WHERE conv_id = ?", [conv_id]
     )
-    [seq] = await cassandra.execute(
-        "SELECT last_seq, first_bucket FROM conversation_seq WHERE conv_id = ?", [conv_id]
+    [conversation] = await cassandra.execute(
+        "SELECT first_bucket FROM conversations WHERE conv_id = ?", [conv_id]
     )
     chat_lists = [
         await cassandra.execute(
@@ -70,7 +70,7 @@ async def rows(cassandra: CassandraManager, conv_id: uuid.UUID, *users: uuid.UUI
         )
         for user in users
     ]
-    return {"members": members, "seq": seq, "chat_lists": chat_lists}
+    return {"members": members, "conversation": conversation, "chat_lists": chat_lists}
 
 
 def test_month_bucket() -> None:
@@ -91,24 +91,24 @@ async def test_the_rows_written(cassandra: CassandraManager) -> None:
         ],
         key=lambda r: r["user_id"],
     )
-    assert found["seq"] == {"last_seq": 0, "first_bucket": 202612}
+    assert found["conversation"] == {"first_bucket": 202612}
     for chat_list in found["chat_lists"]:
         assert chat_list == [{"kind": "direct", "title": None, "joined_at": joined}]
 
 
-async def test_a_repeat_never_resets_the_numbering(cassandra: CassandraManager) -> None:
+async def test_a_repeat_keeps_the_stored_first_bucket(cassandra: CassandraManager) -> None:
     a, b = uuid.uuid7(), uuid.uuid7()
     conv_id = uuid.UUID(await create(make_chat(cassandra), a, b))
-    # Messages were sent meanwhile (step 5 numbers them with LWTs).
+    # A stored value the create itself would never write (it writes the current month).
     await cassandra.execute(
-        "UPDATE conversation_seq SET last_seq = 5 WHERE conv_id = ? IF last_seq = 0", [conv_id]
+        "UPDATE conversations SET first_bucket = 202511 WHERE conv_id = ? IF EXISTS", [conv_id]
     )
     # Next month, and with the members' rows lost (a partial failure): the writes run again.
     await cassandra.execute("DELETE FROM conversation_members WHERE conv_id = ?", [conv_id])
     later = datetime(2027, 2, 1, tzinfo=UTC)
     assert await create(make_chat(cassandra, now=later), b, a) == str(conv_id)
     found = await rows(cassandra, conv_id, a, b)
-    assert found["seq"] == {"last_seq": 5, "first_bucket": 202612}  # untouched
+    assert found["conversation"] == {"first_bucket": 202511}  # untouched
     assert {r["user_id"] for r in found["members"]} == {a, b}  # written again
 
 

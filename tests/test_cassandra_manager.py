@@ -322,21 +322,19 @@ async def test_a_listener_that_raises_is_skipped(session: FakeSession) -> None:
 async def test_the_real_driver(cassandra: CassandraManager) -> None:
     conv_id = uuid.uuid4()
     rows = await cassandra.execute(
-        "INSERT INTO conversation_seq (conv_id, last_seq, first_bucket) VALUES (?, 0, ?) "
-        "IF NOT EXISTS",
+        "INSERT INTO conversations (conv_id, first_bucket) VALUES (?, ?) IF NOT EXISTS",
         [conv_id, 202612],
     )
     assert rows[0]["[applied]"] is True
     again = await cassandra.execute(
-        "INSERT INTO conversation_seq (conv_id, last_seq, first_bucket) VALUES (?, 5, ?) "
-        "IF NOT EXISTS",
+        "INSERT INTO conversations (conv_id, first_bucket) VALUES (?, ?) IF NOT EXISTS",
         [conv_id, 202701],
     )
     assert again[0]["[applied]"] is False  # the existing row is returned, not overwritten
     [row] = await cassandra.execute(
-        "SELECT last_seq, first_bucket FROM conversation_seq WHERE conv_id = ?", [conv_id]
+        "SELECT first_bucket FROM conversations WHERE conv_id = ?", [conv_id]
     )
-    assert row == {"last_seq": 0, "first_bucket": 202612}
+    assert row == {"first_bucket": 202612}
     await cassandra.probe_round()
     assert cassandra.available
 
