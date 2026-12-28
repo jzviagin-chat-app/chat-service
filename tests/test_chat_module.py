@@ -287,7 +287,8 @@ ORDER_ID = uuid.UUID("01a2ce8b-d3ff-7000-8000-000000000001")
 MSG_ID = uuid.UUID("0193f0a2-3333-7444-8555-666677778888")
 NOW_MS = int(NOW.timestamp() * 1000)
 DAY_MS = 24 * 3600 * 1000
-MAX_PAYLOAD = 512 * 1024
+MAX_PAYLOAD = 512 * 1024  # base64 characters
+MAX_PAYLOAD_DECODED = MAX_PAYLOAD // 4 * 3  # 393216 bytes = 384 KiB
 
 
 def b64(data: bytes) -> str:
@@ -492,25 +493,38 @@ async def test_an_empty_payload_is_accepted(send_chat: ChatModule, store: FakeSt
     assert store.messages[0].payload == b""
 
 
-async def test_a_payload_of_512_kib_is_accepted(send_chat: ChatModule, store: FakeStore) -> None:
-    data = bytes(range(256)) * (MAX_PAYLOAD // 256)
+async def test_a_payload_of_512_kib_of_base64_is_accepted(
+    send_chat: ChatModule, store: FakeStore
+) -> None:
+    data = bytes(range(256)) * (MAX_PAYLOAD_DECODED // 256)
+    assert len(b64(data)) == MAX_PAYLOAD  # exactly 524288 characters
     assert (await ask(send_chat, send_frame(payload=b64(data))))["type"] == "result"
     assert store.messages[0].payload == data
 
 
-async def test_a_payload_over_512_kib_is_too_large(send_chat: ChatModule, store: FakeStore) -> None:
-    reply = await ask(send_chat, send_frame(payload=b64(b"x" * (MAX_PAYLOAD + 1))))
-    assert reply == {
-        "type": "error",
-        "ref": "r1",
-        "error": "too_large",
-        "message": "payload is larger than 512 KiB",
-    }
+TOO_LARGE = {
+    "type": "error",
+    "ref": "r1",
+    "error": "too_large",
+    "message": "payload is over 512 KiB of base64 text",
+}
+
+
+async def test_a_payload_over_512_kib_of_base64_is_too_large(
+    send_chat: ChatModule, store: FakeStore
+) -> None:
+    payload = b64(b"x" * (MAX_PAYLOAD_DECODED + 1))
+    assert len(payload) == MAX_PAYLOAD + 4  # the next valid base64 length
+    assert await ask(send_chat, send_frame(payload=payload)) == TOO_LARGE
     assert store.calls == []
 
 
+async def test_a_too_long_payload_is_too_large_before_it_is_decoded(send_chat: ChatModule) -> None:
+    assert await ask(send_chat, send_frame(payload="!" * (MAX_PAYLOAD + 1))) == TOO_LARGE
+
+
 async def test_validation_comes_before_too_large(send_chat: ChatModule) -> None:
-    frame = send_frame(payload=b64(b"x" * (MAX_PAYLOAD + 1)), payload_ver=0)
+    frame = send_frame(payload="A" * (MAX_PAYLOAD + 4), payload_ver=0)
     assert (await ask(send_chat, frame))["error"] == "invalid_request"
 
 
@@ -536,7 +550,7 @@ async def test_created_at_further_than_24_h_is_refused(
 
 
 async def test_too_large_comes_before_bad_created_at(send_chat: ChatModule) -> None:
-    frame = send_frame(payload=b64(b"x" * (MAX_PAYLOAD + 1)), created_at=0)
+    frame = send_frame(payload="A" * (MAX_PAYLOAD + 4), created_at=0)
     assert (await ask(send_chat, frame))["error"] == "too_large"
 
 

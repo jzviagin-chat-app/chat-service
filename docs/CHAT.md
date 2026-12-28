@@ -151,14 +151,20 @@ history; ARCHITECTURE.md §5.6). Fan-out to inboxes comes in step 6, delivery in
    are refused) → else `created_at must be an integer: milliseconds since 1970-01-01 UTC`.
 4. `payload_ver`: a JSON integer from 1 to 2³¹−1 (a Cassandra `int`) → else
    `payload_ver must be an integer from 1 to 2147483647`.
-5. `payload`: a string in standard base64 (alphabet `A–Z a–z 0–9 + /`, padded with `=`, strict: no
-   whitespace, no missing or extra padding, nothing after the padding; the URL-safe alphabet is refused)
-   → else `payload must be a base64 string (standard, padded)`. An empty string is an empty payload.
-6. Then: the decoded payload over 512 KiB (524,288 bytes) → `error too_large`
-   (`payload is larger than 512 KiB`).
-7. Then: `created_at` more than 24 h before or after the server's time → `error bad_created_at`
+5. `payload` missing or not a string → `invalid_request`, `"field":"payload"`,
+   `payload must be a base64 string (standard, padded)`.
+6. The limit counts the **base64 text**, not the decoded bytes (decided 2026-12-29): `payload` longer
+   than 512 KiB of base64 text (524,288 characters; ≈ 384 KiB decoded) → `error too_large`
+   (`payload is over 512 KiB of base64 text`). Checked here, before decoding (the expensive part), so an
+   over-long payload is `too_large` even if it isn't valid base64. Why 512 KiB: the largest text
+   message (65,536 characters × 4 bytes in UTF-8 = 256 KiB, plus a little encryption overhead) is
+   ≈ 341 KiB in base64; 512 KiB is that with 1.5× headroom.
+7. `payload` not in standard base64 (alphabet `A–Z a–z 0–9 + /`, padded with `=`, strict: no whitespace,
+   no missing or extra padding, nothing after the padding; the URL-safe alphabet is refused) → the
+   `invalid_request` of 5. An empty string is an empty payload.
+8. Then: `created_at` more than 24 h before or after the server's time → `error bad_created_at`
    (`created_at is more than 24 h from server time`); exactly 24 h is accepted.
-8. A refused request touches nothing (no Cassandra query).
+9. A refused request touches nothing (no Cassandra query).
 
 ### S3. Flow
 1. The Cassandra manager is not available → `error unavailable`, `storage unavailable`, at once.
@@ -178,8 +184,8 @@ history; ARCHITECTURE.md §5.6). Fan-out to inboxes comes in step 6, delivery in
 1. Logged per stored message: `message stored` with `conv_id`, `msg_id`, `order_id`. Never the payload
    or `created_at`.
 2. Metrics: `chat_requests_total{type="send"}` (R4.2); traces as R4.3.
-3. Frame size: a 512 KiB payload is ~683 KiB in base64, so the gateway's limit after `auth` is 700 KiB
-   (docs/GATEWAY.md R6.2).
+3. Frame size: the gateway's limit after `auth` is 520 KiB (docs/GATEWAY.md R6.2): the largest payload
+   (512 KiB of base64 text) + 8 KiB for the other fields (~250 bytes in a send frame).
 
 ---
 

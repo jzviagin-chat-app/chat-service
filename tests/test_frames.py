@@ -331,22 +331,22 @@ async def test_a_send_without_cassandra_is_unavailable(
 async def test_a_send_with_the_largest_payload_fits_the_default_frame_limit(
     server: Server, connect_device: Connect
 ) -> None:
-    """512 KiB in base64 is ~683 KiB: under MAX_FRAME_BYTES (700 KiB). It reaches the chat module,
-    passes its checks and gets the storage answer (no Cassandra here)."""
+    """A payload of 512 KiB of base64 (384 KiB decoded) fits MAX_FRAME_BYTES (520 KiB). It reaches
+    the chat module, passes its checks and gets the storage answer (no Cassandra here)."""
     device = await connect_device(server)
-    frame = a_send(b"x" * 512 * 1024)
-    assert 680 * 1024 < len(json.dumps(frame)) < 700 * 1024
+    frame = a_send(b"x" * 384 * 1024)
+    assert 512 * 1024 < len(json.dumps(frame)) < 513 * 1024
     await send(device.ws, frame)
     assert (await recv(device.ws, wait=10))["message"] == "storage unavailable"
-    await send(device.ws, {"type": "ping", "padding": "x" * (690 * 1024)})
+    await send(device.ws, {"type": "ping", "padding": "x" * (515 * 1024)})
     assert await recv(device.ws, wait=10) == {"type": "pong"}
 
 
-async def test_the_default_frame_limit_is_700_kib(server: Server, connect_device: Connect) -> None:
+async def test_the_default_frame_limit_is_520_kib(server: Server, connect_device: Connect) -> None:
     device = await connect_device(server)
-    await send(device.ws, {"type": "ping", "padding": "x" * (700 * 1024)})
+    await send(device.ws, {"type": "ping", "padding": "x" * (520 * 1024)})
     assert await recv(device.ws, wait=10) == gateway_error("frame_too_large")
-    await send(device.ws, {"type": "ping", "padding": "x" * (701 * 1024)})  # above 700 + 1 KiB
+    await send(device.ws, {"type": "ping", "padding": "x" * (521 * 1024)})  # above 520 + 1 KiB
     assert await frames_until_closed(device.ws) == ([], 1009)
 
 

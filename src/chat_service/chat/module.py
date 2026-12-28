@@ -35,7 +35,9 @@ UUID_EXAMPLE = "0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f"
 NOT_A_UUID = f"user_id must be a UUID in lowercase 8-4-4-4-12 form, e.g. {UUID_EXAMPLE}"
 
 # send's limits (docs/CHAT.md §4).
-MAX_PAYLOAD_BYTES = 512 * 1024  # decoded
+# The base64 text (ASCII: characters = bytes), ~384 KiB decoded. The largest text message (65,536
+# characters x 4 bytes in UTF-8 = 256 KiB, plus encryption overhead) is ~341 KiB in base64.
+MAX_PAYLOAD_BASE64_CHARS = 512 * 1024
 MAX_CLOCK_DIFFERENCE = timedelta(hours=24)  # created_at vs. the server's time
 MAX_PAYLOAD_VER = 2**31 - 1  # a Cassandra int
 
@@ -163,8 +165,6 @@ class ChatModule:
             return parsed  # an error reply
         conv_id, msg_id, created_at_ms, payload_ver, payload = parsed
 
-        if len(payload) > MAX_PAYLOAD_BYTES:
-            return _error(frame, "too_large", "payload is larger than 512 KiB")
         created_at = _from_epoch_ms(created_at_ms, self._now())
         if created_at is None:
             return _error(frame, "bad_created_at", "created_at is more than 24 h from server time")
@@ -196,11 +196,13 @@ class ChatModule:
 # ---- send's validation (docs/CHAT.md S2) ----
 
 SendFields = tuple[uuid.UUID, uuid.UUID, int, int, bytes]
+BAD_PAYLOAD = "payload must be a base64 string (standard, padded)"
 
 
 def _parse_send(frame: dict[str, Any]) -> SendFields | Reply:
     """The send frame's fields (conv_id, msg_id, created_at in ms, payload_ver, decoded payload),
-    or the `invalid_request` reply for the first bad one."""
+    or the reply for the first bad one: `invalid_request`, or `too_large` for a payload over the
+    limit (checked before decoding it, which is the expensive part)."""
     conv_text = frame.get("conv_id")
     if not isinstance(conv_text, str):
         return _invalid(frame, "conv_id", "conv_id is missing")
@@ -230,9 +232,13 @@ def _parse_send(frame: dict[str, Any]) -> SendFields | Reply:
             frame, "payload_ver", f"payload_ver must be an integer from 1 to {MAX_PAYLOAD_VER}"
         )
     payload_text = frame.get("payload")
-    payload = _decode_base64(payload_text) if isinstance(payload_text, str) else None
+    if not isinstance(payload_text, str):
+        return _invalid(frame, "payload", BAD_PAYLOAD)
+    if len(payload_text) > MAX_PAYLOAD_BASE64_CHARS:
+        return _error(frame, "too_large", "payload is over 512 KiB of base64 text")
+    payload = _decode_base64(payload_text)
     if payload is None:
-        return _invalid(frame, "payload", "payload must be a base64 string (standard, padded)")
+        return _invalid(frame, "payload", BAD_PAYLOAD)
     return uuid.UUID(conv_text), uuid.UUID(msg_text), created_at, payload_ver, payload
 
 
