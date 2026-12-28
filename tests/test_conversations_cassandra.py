@@ -1,7 +1,8 @@
-"""create_conversation against a real Cassandra (docs/CHAT.md R3.4-R3.7): the rows it writes, and
-that a repeat keeps the stored first_bucket. The last tests go through the whole service: a socket,
-the gateway, the chat module, Cassandra and a fake auth-service."""
+"""create_conversation and send against a real Cassandra (docs/CHAT.md R3.4-R3.7, S3.3): the rows
+they write, and that a repeated create keeps the stored first_bucket. The last tests go through the
+whole service: a socket, the gateway, the chat module, Cassandra and a fake auth-service."""
 
+import base64
 import uuid
 from datetime import UTC, datetime
 
@@ -9,7 +10,7 @@ import pytest
 from httpx2 import AsyncClient
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import ConversationStore, month_bucket
+from chat_service.chat.conversations import ConversationStore, month_bucket, uuid7_month_bucket
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraManager
@@ -120,6 +121,83 @@ async def test_a_chat_with_yourself(cassandra: CassandraManager) -> None:
     assert len(found["chat_lists"][0]) == 1
 
 
+# ---- send ----
+
+
+async def test_a_message_is_stored_in_the_history(cassandra: CassandraManager) -> None:
+    a, b = uuid.uuid7(), uuid.uuid7()
+    device = uuid.uuid7()
+    chat = make_chat(cassandra, now=datetime.now(UTC))  # created_at is checked against it
+    conv_id = uuid.UUID(await create(chat, a, b))
+    msg_id = uuid.uuid7()
+    created_at_ms = int(datetime.now(UTC).timestamp() * 1000) - 1234
+    payload = bytes(range(256)) * 4
+    [reply] = await chat.handle(
+        {
+            "user_id": str(a),
+            "device_id": str(device),
+            "frame": {
+                "type": "send",
+                "ref": "s1",
+                "conv_id": str(conv_id),
+                "msg_id": str(msg_id),
+                "created_at": created_at_ms,
+                "payload_ver": 3,
+                "payload": base64.b64encode(payload).decode(),
+            },
+        }
+    )
+    assert reply["type"] == "result", reply
+    order_id = uuid.UUID(reply["order_id"])
+    assert order_id.version == 7 and reply["msg_id"] == str(msg_id)
+    bucket = uuid7_month_bucket(order_id)
+    found = await cassandra.execute(
+        "SELECT * FROM message_history WHERE conv_id = ? AND month_bucket = ?", [conv_id, bucket]
+    )
+    created_at = datetime.fromtimestamp(created_at_ms / 1000, UTC).replace(tzinfo=None)
+    assert found == [
+        {
+            "conv_id": conv_id,
+            "month_bucket": bucket,
+            "order_id": order_id,
+            "msg_id": msg_id,
+            "sender_user_id": a,
+            "sender_device_id": device,
+            "payload_ver": 3,
+            "payload": payload,
+            "created_at": created_at,
+        }
+    ]
+
+
+async def test_a_stranger_cannot_send(cassandra: CassandraManager) -> None:
+    a, b = uuid.uuid7(), uuid.uuid7()
+    chat = make_chat(cassandra, now=datetime.now(UTC))
+    conv_id = uuid.UUID(await create(chat, a, b))
+    [reply] = await chat.handle(
+        {
+            "user_id": str(uuid.uuid7()),
+            "device_id": str(uuid.uuid7()),
+            "frame": {
+                "type": "send",
+                "conv_id": str(conv_id),
+                "msg_id": str(uuid.uuid7()),
+                "created_at": int(datetime.now(UTC).timestamp() * 1000),
+                "payload_ver": 1,
+                "payload": "",
+            },
+        }
+    )
+    assert reply["error"] == "not_member"
+    assert (
+        await cassandra.execute(
+            "SELECT order_id FROM message_history WHERE conv_id = ? AND month_bucket = ?",
+            [conv_id, month_bucket(datetime.now(UTC))],
+        )
+        == []
+    )
+
+
 # ---- the whole service ----
 
 
@@ -168,3 +246,16 @@ async def test_create_conversation_over_the_socket(
         "error": "unknown_user",
         "message": "no such user",
     }
+
+    send_frame = {
+        "type": "send",
+        "ref": "s1",
+        "conv_id": expected,
+        "msg_id": str(uuid.uuid7()),
+        "created_at": int(datetime.now(UTC).timestamp() * 1000),
+        "payload_ver": 1,
+        "payload": base64.b64encode(b"hi").decode(),
+    }
+    await send(device.ws, send_frame)
+    reply = await recv(device.ws, wait=10)
+    assert reply["type"] == "result" and reply["msg_id"] == send_frame["msg_id"], reply

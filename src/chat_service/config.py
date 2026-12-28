@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     rate_limit_burst: PositiveInt = 40
     rate_limit_max_refusals: PositiveInt = 10  # in a row -> close 4007
     max_frame_bytes_unauthenticated: PositiveInt = 16 * 1024
-    max_frame_bytes: PositiveInt = 64 * 1024
+    max_frame_bytes: PositiveInt = 700 * 1024  # a send with a 512 KiB payload in base64
     handler_timeout_seconds: PositiveFloat = 10.0  # the chat module's answer to one frame
     # A send from a background loop (resync, signed_out, replaced) that hasn't finished by then:
     # the phone stopped reading, the socket is dropped (R2.5).

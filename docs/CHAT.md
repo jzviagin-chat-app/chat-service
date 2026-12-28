@@ -1,6 +1,6 @@
 # Chat module: requirements
 
-The chat module (`src/chat_service/chat/`) owns conversations and, later, messages (PLAN.md §4, §5.1 and
+The chat module (`src/chat_service/chat/`) owns conversations and messages (PLAN.md §4, §5.1 and
 ARCHITECTURE.md §5.6 in chat-infra). It gets the frames the gateway forwards, as the envelope of
 docs/GATEWAY.md §3 (`user_id` and `device_id` already verified by the gateway), and answers with frames.
 It never imports `chat_service.gateway`; it has no sockets and no token checks. To the gateway it is a
@@ -39,12 +39,13 @@ Requests are dispatched by a table (request type → handler); its keys are the 
 | Type | Answer |
 |---|---|
 | `create_conversation` | §2 |
-| `send` | `error unavailable` until step 5 (messages are not built yet) |
+| `send` | §4 |
 
 The gateway forwards only these types (docs/GATEWAY.md R7.5). Anything else that reaches the module
 anyway gets no answer (`[]`).
 
-Error codes: `invalid_request`, `unknown_user`, `unavailable`.
+Error codes: `invalid_request`, `unknown_user`, `not_member`, `too_large`, `bad_created_at`,
+`unavailable`.
 
 ## 2. `create_conversation` (phase 9 step 4)
 
@@ -111,7 +112,8 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
    (`conv_id`, user ids).
 2. Metrics (port 9100, fixed label values only):
    - `chat_requests_total{type,outcome}`: `type` = `create_conversation` or `send`; `outcome` = `ok`,
-     `invalid_request`, `unknown_user`, `unavailable`;
+     `invalid_request`, `unknown_user`, `unavailable`, and for `send` also `not_member`, `too_large`,
+     `bad_created_at`;
    - `chat_user_checks_total{outcome}`: auth-service user checks: `active`, `blocked`, `other` (another
      status), `unknown`, `check_failed`;
    - `chat_cassandra_unavailable` (0/1): the Cassandra manager has no session yet or is open.
@@ -127,6 +129,57 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
    refused until it is available again. A shorter blip only gives `unavailable` replies.
 3. `GET /livez` (liveness and startup) is always 200 once the app has started: nothing the chat module,
    Redis or Cassandra does restarts the pod.
+
+## 4. `send` (phase 9 step 5)
+
+Request `{"type":"send","ref":…,"conv_id":…,"msg_id":…,"created_at":…,"payload_ver":…,"payload":…}` →
+`{"type":"result","ref":…,"msg_id":"<the request's msg_id>","order_id":"<uuid>"}` = ✓ (stored in the
+history; ARCHITECTURE.md §5.6). Fan-out to inboxes comes in step 6, delivery in step 7.
+
+### S1. The order id
+1. `order_id` = a new UUIDv7 (`uuid.uuid7()`, server time), made once, when the handler starts (before
+   validation). Conversations are sorted by it; `created_at` is only shown.
+2. The history month bucket = the month (UTC) of `order_id`'s timestamp (its first 48 bits, Unix ms), as
+   `YYYYMM`.
+
+### S2. Validation (in this order; the first failure answers)
+1. `conv_id`: missing or not a string → `invalid_request`, `"field":"conv_id"`, `conv_id is missing`;
+   not a canonical lowercase UUID (as R2.2) → `conv_id must be a UUID in lowercase 8-4-4-4-12 form, …`.
+2. `msg_id`: missing / not a string → `msg_id is missing`; not canonical, or not version 7 →
+   `msg_id must be a UUIDv7 in lowercase 8-4-4-4-12 form, …` (`"field":"msg_id"`).
+3. `created_at`: a JSON integer, milliseconds since 1970-01-01 UTC (`true` / `false`, floats and strings
+   are refused) → else `created_at must be an integer: milliseconds since 1970-01-01 UTC`.
+4. `payload_ver`: a JSON integer from 1 to 2³¹−1 (a Cassandra `int`) → else
+   `payload_ver must be an integer from 1 to 2147483647`.
+5. `payload`: a string in standard base64 (alphabet `A–Z a–z 0–9 + /`, padded with `=`, strict: no
+   whitespace, no missing or extra padding, nothing after the padding; the URL-safe alphabet is refused)
+   → else `payload must be a base64 string (standard, padded)`. An empty string is an empty payload.
+6. Then: the decoded payload over 512 KiB (524,288 bytes) → `error too_large`
+   (`payload is larger than 512 KiB`).
+7. Then: `created_at` more than 24 h before or after the server's time → `error bad_created_at`
+   (`created_at is more than 24 h from server time`); exactly 24 h is accepted.
+8. A refused request touches nothing (no Cassandra query).
+
+### S3. Flow
+1. The Cassandra manager is not available → `error unavailable`, `storage unavailable`, at once.
+2. Read the members of `conv_id` (`conversation_members`, the same read as R3.2). The caller (the
+   envelope's `user_id`) is not one of them, or there is no such conversation → `error not_member`
+   (`not a member of this conversation`). The other member's status is not checked (a blocked or
+   deleted recipient is not an error).
+3. One plain `INSERT` into `message_history`: `conv_id`, `month_bucket` (S1.2), `order_id`, `msg_id`,
+   `sender_user_id` = the envelope's `user_id`, `sender_device_id` = the envelope's `device_id`,
+   `payload_ver`, `payload` (the decoded bytes), `created_at` (the app's time, as a timestamp).
+   No dedup: a resend is stored again with a new `order_id` (the apps drop known `msg_id`s).
+4. Answer the `result`.
+5. Any Cassandra error or timeout in 2 or 3 → `error unavailable`, `storage unavailable` (dev: the cause
+   appended, §1); one attempt, no retry (the app keeps the message in its outbox and resends).
+
+### S4. Privacy and observability
+1. Logged per stored message: `message stored` with `conv_id`, `msg_id`, `order_id`. Never the payload
+   or `created_at`.
+2. Metrics: `chat_requests_total{type="send"}` (R4.2); traces as R4.3.
+3. Frame size: a 512 KiB payload is ~683 KiB in base64, so the gateway's limit after `auth` is 700 KiB
+   (docs/GATEWAY.md R6.2).
 
 ---
 

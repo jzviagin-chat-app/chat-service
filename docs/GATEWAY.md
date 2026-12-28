@@ -179,7 +179,8 @@ accepted, unless the local list knows the device.
    received counts (auth and ping too, before auth too). Over it: `error rate_limited`, frame dropped.
    `RATE_LIMIT_MAX_REFUSALS` (10) refusals in a row: close 4007. An accepted frame resets the count.
 2. Frame size (UTF-8 bytes): at most `MAX_FRAME_BYTES_UNAUTHENTICATED` (16 KiB) before auth,
-   `MAX_FRAME_BYTES` (64 KiB) after. Bigger: `error frame_too_large`, frame dropped.
+   `MAX_FRAME_BYTES` (700 KiB) after: a `send` with the largest payload (512 KiB, ~683 KiB in base64,
+   docs/CHAT.md §4) fits. Bigger: `error frame_too_large`, frame dropped.
    Memory guard: uvicorn reads a whole message before the app sees it, so it runs with
    `ws_max_size` = `MAX_FRAME_BYTES` + 1 KiB (`src/chat_service/server.py`, used by the container, local
    runs and the tests). A bigger message (before or after auth) is refused by uvicorn without buffering
@@ -340,7 +341,7 @@ The gateway calls `handle` with one dict per forwarded frame and awaits a list o
 
 - `frame.type` is one of the chat types of R7.5.
 
-What the chat module answers: docs/CHAT.md (until step 5, `send` gets `error unavailable`).
+What the chat module answers: docs/CHAT.md.
 
 ## 4. Redis (db 2, shared with auth-service)
 

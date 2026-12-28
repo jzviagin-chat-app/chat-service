@@ -5,7 +5,7 @@ Start: uv run python -m chat_service.server --host 127.0.0.1 --port 8002
 
 Why the WebSocket limits matter (docs/GATEWAY.md R6.2): uvicorn reads a whole message into memory
 before our app sees it, and its default limit is 16 MiB. The gateway's own size check
-(MAX_FRAME_BYTES, 64 KiB) runs only after that, so a few sockets sending 16 MiB messages could
+(MAX_FRAME_BYTES, 700 KiB) runs only after that, so a few sockets sending 16 MiB messages could
 exhaust the pod's 256 MiB. With `ws_max_size` just above our limit, uvicorn itself closes a socket
 that sends a bigger message, with 1009 ("message too big"), before buffering it.
 """

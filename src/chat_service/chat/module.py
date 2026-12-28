@@ -8,14 +8,16 @@ request's `trace_id`; with `debug` (ENVIRONMENT=dev) its message also says the e
 (docs/CHAT.md §1).
 """
 
+import base64
 import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from datetime import UTC, datetime
-from typing import Any, Protocol
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol, TypeGuard
 
 from chat_service.chat.conversation_id import direct_conversation_id
+from chat_service.chat.conversations import UNIX_EPOCH, NewMessage
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManagerError
 from chat_service.core.metrics import CHAT_REQUESTS
@@ -29,9 +31,13 @@ SEND = "send"
 _CANONICAL_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # A W3C traceparent: version-traceid-spanid-flags (docs/GATEWAY.md §3).
 _TRACEPARENT = re.compile(r"[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}")
-NOT_A_UUID = (
-    "user_id must be a UUID in lowercase 8-4-4-4-12 form, e.g. 0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f"
-)
+UUID_EXAMPLE = "0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f"
+NOT_A_UUID = f"user_id must be a UUID in lowercase 8-4-4-4-12 form, e.g. {UUID_EXAMPLE}"
+
+# send's limits (docs/CHAT.md §4).
+MAX_PAYLOAD_BYTES = 512 * 1024  # decoded
+MAX_CLOCK_DIFFERENCE = timedelta(hours=24)  # created_at vs. the server's time
+MAX_PAYLOAD_VER = 2**31 - 1  # a Cassandra int
 
 
 class Store(Protocol):
@@ -45,6 +51,8 @@ class Store(Protocol):
     async def create_direct(
         self, conv_id: uuid.UUID, users: Collection[uuid.UUID], now: datetime
     ) -> None: ...
+
+    async def add_message(self, message: NewMessage) -> None: ...
 
 
 class Users(Protocol):
@@ -70,12 +78,14 @@ class ChatModule:
         available: Callable[[], bool],
         debug: bool = False,
         now: Callable[[], datetime] = utc_now,
+        new_order_id: Callable[[], uuid.UUID] = uuid.uuid7,
     ) -> None:
         self._store = store
         self._users = users
         self._available = available
         self._debug = debug  # ENVIRONMENT=dev: error messages say the exact cause
         self._now = now
+        self._new_order_id = new_order_id
         # The supported request types (docs/CHAT.md §1). The gateway forwards only these.
         self._handlers: dict[str, Handler] = {
             CREATE_CONVERSATION: self._create_conversation,
@@ -143,10 +153,108 @@ class ChatModule:
         """`error unavailable` with a fixed message; in dev the exact cause is appended."""
         return _error(frame, "unavailable", f"{message}: {cause}" if self._debug else message)
 
-    # ---- send (step 5) ----
+    # ---- send (docs/CHAT.md §4) ----
 
     async def _send(self, envelope: dict[str, Any]) -> Reply:
-        return _error(envelope["frame"], "unavailable", "messages are not available yet")
+        order_id = self._new_order_id()  # the message's place in the conversation: received now
+        frame: dict[str, Any] = envelope["frame"]
+        parsed = _parse_send(frame)
+        if isinstance(parsed, dict):
+            return parsed  # an error reply
+        conv_id, msg_id, created_at_ms, payload_ver, payload = parsed
+
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            return _error(frame, "too_large", "payload is larger than 512 KiB")
+        created_at = _from_epoch_ms(created_at_ms, self._now())
+        if created_at is None:
+            return _error(frame, "bad_created_at", "created_at is more than 24 h from server time")
+
+        if not self._store.available:
+            return self._unavailable(frame, STORAGE_UNAVAILABLE, "cassandra is not available")
+        caller = uuid.UUID(envelope["user_id"])  # verified by the gateway (token claims)
+        message = NewMessage(
+            conv_id=conv_id,
+            order_id=order_id,
+            msg_id=msg_id,
+            sender_user_id=caller,
+            sender_device_id=uuid.UUID(envelope["device_id"]),
+            payload_ver=payload_ver,
+            payload=payload,
+            created_at=created_at,
+        )
+        try:
+            if caller not in await self._store.members(conv_id):
+                return _error(frame, "not_member", "not a member of this conversation")
+            await self._store.add_message(message)
+        except CassandraManagerError as e:
+            return self._unavailable(frame, STORAGE_UNAVAILABLE, _storage_cause(e))
+        ids = {"conv_id": str(conv_id), "msg_id": str(msg_id), "order_id": str(order_id)}
+        log.info("message stored", extra=ids)  # never the payload or created_at
+        return _result(frame, msg_id=str(msg_id), order_id=str(order_id))
+
+
+# ---- send's validation (docs/CHAT.md S2) ----
+
+SendFields = tuple[uuid.UUID, uuid.UUID, int, int, bytes]
+
+
+def _parse_send(frame: dict[str, Any]) -> SendFields | Reply:
+    """The send frame's fields (conv_id, msg_id, created_at in ms, payload_ver, decoded payload),
+    or the `invalid_request` reply for the first bad one."""
+    conv_text = frame.get("conv_id")
+    if not isinstance(conv_text, str):
+        return _invalid(frame, "conv_id", "conv_id is missing")
+    if not _CANONICAL_UUID.fullmatch(conv_text):
+        return _invalid(
+            frame,
+            "conv_id",
+            f"conv_id must be a UUID in lowercase 8-4-4-4-12 form, e.g. {UUID_EXAMPLE}",
+        )
+    msg_text = frame.get("msg_id")
+    if not isinstance(msg_text, str):
+        return _invalid(frame, "msg_id", "msg_id is missing")
+    if not _CANONICAL_UUID.fullmatch(msg_text) or uuid.UUID(msg_text).version != 7:
+        return _invalid(
+            frame,
+            "msg_id",
+            f"msg_id must be a UUIDv7 in lowercase 8-4-4-4-12 form, e.g. {UUID_EXAMPLE}",
+        )
+    created_at = frame.get("created_at")
+    if not _is_int(created_at):
+        return _invalid(
+            frame, "created_at", "created_at must be an integer: milliseconds since 1970-01-01 UTC"
+        )
+    payload_ver = frame.get("payload_ver")
+    if not _is_int(payload_ver) or not 1 <= payload_ver <= MAX_PAYLOAD_VER:
+        return _invalid(
+            frame, "payload_ver", f"payload_ver must be an integer from 1 to {MAX_PAYLOAD_VER}"
+        )
+    payload_text = frame.get("payload")
+    payload = _decode_base64(payload_text) if isinstance(payload_text, str) else None
+    if payload is None:
+        return _invalid(frame, "payload", "payload must be a base64 string (standard, padded)")
+    return uuid.UUID(conv_text), uuid.UUID(msg_text), created_at, payload_ver, payload
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    """A JSON integer: `True` / `False` are ints in Python, but not here."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _decode_base64(text: str) -> bytes | None:
+    """Strict standard base64: only the alphabet, correct padding, nothing after it; else None."""
+    try:
+        return base64.b64decode(text, validate=True)
+    except ValueError:  # binascii.Error (bad base64) or a non-ASCII character
+        return None
+
+
+def _from_epoch_ms(ms: int, now: datetime) -> datetime | None:
+    """`ms` as a UTC datetime, or None when it is more than 24 h from `now`."""
+    now_ms = (now - UNIX_EPOCH) // timedelta(milliseconds=1)
+    if abs(ms - now_ms) > MAX_CLOCK_DIFFERENCE // timedelta(milliseconds=1):
+        return None
+    return UNIX_EPOCH + timedelta(milliseconds=ms)
 
 
 # ---- failures ----
