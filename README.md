@@ -4,12 +4,13 @@ The real-time messaging service of the chat system: phones keep one WebSocket to
 messages through it. The design (gateway, per-device inboxes, Cassandra tables, Redis registry) is in
 chat-infra: `docs/PLAN.md` section 4 and `docs/ARCHITECTURE.md` section 5.
 
-**Current state: the gateway and the first chat request.** Same stack and layout as
+**Current state: the gateway, conversations and storing messages.** Same stack and layout as
 [auth-service](https://github.com/jzviagin-chat-app/auth-service). The WebSocket at `/ws` is served by the
 **gateway**: token check against auth-service's JWKS, the device registry and holder channel in Redis,
 sign-outs, renewal and expiry, limits, and forwarding each device's requests one at a time to the
 **chat module**, which answers `create_conversation` (1:1 conversations in Cassandra; the other user is
-checked with auth-service) and still answers `send` with `unavailable` (messages come next).
+checked with auth-service) and `send` (the message is stored in the conversation's history, ✓ =
+`result {msg_id, order_id}`; fan-out to the devices' inboxes and delivery come next).
 Requirements, frames, close codes and the Redis messages: [docs/GATEWAY.md](docs/GATEWAY.md); the chat
 module and the Cassandra manager: [docs/CHAT.md](docs/CHAT.md).
 
@@ -45,7 +46,8 @@ src/chat_service/
   chat/            the chat module (docs/CHAT.md)
     module.py        the handler given to the gateway: requests -> result / error
     conversation_id.py  the 1:1 conversation id (permanent formula)
-    conversations.py Cassandra rows: conversations, conversation_members, user_conversations
+    conversations.py Cassandra rows: conversations, conversation_members, user_conversations,
+                     message_history
     users.py         auth-service's internal user check
 tests/             pytest; conftest.py holds the shared fixtures (real uvicorn + Redis, fake
                    auth-service, Cassandra fixtures); cql/schema.cql = the chat tables we use

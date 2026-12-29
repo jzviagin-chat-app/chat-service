@@ -176,7 +176,8 @@ async def test_the_outage_rule_while_on(
     await enter_outage(server.gateway)
     await send(fresh.ws, {"type": "send", "ref": 1})  # iat under 120 s: forwarded (chat answers)
     reply = await recv(fresh.ws)
-    assert (reply["type"], reply["error"], reply["ref"]) == ("error", "unavailable", 1)
+    # The chat module's own answer (an empty send is invalid): proof that it was forwarded.
+    assert (reply["type"], reply["error"], reply["ref"]) == ("error", "invalid_request", 1)
     await send(old.ws, {"type": "send", "ref": 2})  # iat too old: renew first
     frames, code = await frames_until_closed(old.ws)
     assert frames == [{"type": "auth_required"}, gateway_error("token_expired")]

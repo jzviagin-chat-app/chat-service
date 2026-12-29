@@ -106,7 +106,7 @@ class MetricsServer:
 CHAT_REQUESTS = Counter(
     "chat_requests_total",
     "Chat requests answered, by type (create_conversation, send) and outcome (ok, "
-    "invalid_request, unknown_user, unavailable)",
+    "invalid_request, unknown_user, not_member, too_large, bad_created_at, unavailable)",
     ["type", "outcome"],
 )
 CHAT_USER_CHECKS = Counter(

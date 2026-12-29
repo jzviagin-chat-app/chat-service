@@ -2,7 +2,9 @@
 forwarding to chat (R7)."""
 
 import asyncio
+import base64
 import json
+import time
 import uuid
 from typing import Any
 
@@ -301,17 +303,51 @@ async def test_a_failing_handler_answers_unavailable(
     await assert_open(device.ws)
 
 
-async def test_the_chat_module_answers_send_unavailable(
+def a_send(payload: bytes) -> dict[str, Any]:
+    return {
+        "type": "send",
+        "ref": 9,
+        "conv_id": str(uuid.uuid4()),
+        "msg_id": str(uuid.uuid7()),
+        "created_at": int(time.time() * 1000),
+        "payload_ver": 1,
+        "payload": base64.b64encode(payload).decode(),
+    }
+
+
+async def test_a_send_without_cassandra_is_unavailable(
     server: Server, connect_device: Connect
 ) -> None:
-    device = await connect_device(server)
-    await send(device.ws, {"type": "send", "ref": 9})
+    device = await connect_device(server)  # the test server's Cassandra never connects
+    await send(device.ws, a_send(b"hi"))
     assert await recv(device.ws) == {
         "type": "error",
         "error": "unavailable",
         "ref": 9,
-        "message": "messages are not available yet",
+        "message": "storage unavailable",
     }
+
+
+async def test_a_send_with_the_largest_payload_fits_the_default_frame_limit(
+    server: Server, connect_device: Connect
+) -> None:
+    """A payload of 512 KiB of base64 (384 KiB decoded) fits MAX_FRAME_BYTES (520 KiB). It reaches
+    the chat module, passes its checks and gets the storage answer (no Cassandra here)."""
+    device = await connect_device(server)
+    frame = a_send(b"x" * 384 * 1024)
+    assert 512 * 1024 < len(json.dumps(frame)) < 513 * 1024
+    await send(device.ws, frame)
+    assert (await recv(device.ws, wait=10))["message"] == "storage unavailable"
+    await send(device.ws, {"type": "ping", "padding": "x" * (515 * 1024)})
+    assert await recv(device.ws, wait=10) == {"type": "pong"}
+
+
+async def test_the_default_frame_limit_is_520_kib(server: Server, connect_device: Connect) -> None:
+    device = await connect_device(server)
+    await send(device.ws, {"type": "ping", "padding": "x" * (520 * 1024)})
+    assert await recv(device.ws, wait=10) == gateway_error("frame_too_large")
+    await send(device.ws, {"type": "ping", "padding": "x" * (521 * 1024)})  # above 520 + 1 KiB
+    assert await frames_until_closed(device.ws) == ([], 1009)
 
 
 async def test_create_conversation_is_forwarded(server: Server, connect_device: Connect) -> None:

@@ -22,7 +22,7 @@ def test_defaults(settings_env: pytest.MonkeyPatch) -> None:
     assert (s.token_leeway_seconds, s.renewal_grace_seconds) == (30, 30)
     assert (s.jwks_cache_seconds, s.jwks_refetch_min_seconds) == (300, 30)
     assert (s.rate_limit_per_second, s.rate_limit_burst, s.rate_limit_max_refusals) == (20, 40, 10)
-    assert (s.max_frame_bytes_unauthenticated, s.max_frame_bytes) == (16 * 1024, 64 * 1024)
+    assert (s.max_frame_bytes_unauthenticated, s.max_frame_bytes) == (16 * 1024, 520 * 1024)
     assert (s.handler_timeout_seconds, s.outage_token_max_age) == (10, 120)
     assert s.redis_startup_timeout_seconds == 60
     assert (s.redis_timeout_seconds, s.breaker_failure_threshold) == (0.5, 3)

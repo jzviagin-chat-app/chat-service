@@ -28,3 +28,17 @@ CREATE TABLE IF NOT EXISTS conversation_members (
   joined_at timestamp,
   PRIMARY KEY ((conv_id), user_id)
 );
+
+-- Message history: one partition per conversation and month (the month of order_id, UTC).
+CREATE TABLE IF NOT EXISTS message_history (
+  conv_id          uuid,
+  month_bucket     int,        -- e.g. 202612, the month of order_id (UTC)
+  order_id         uuid,       -- UUIDv7, server time
+  msg_id           uuid,       -- made by the app
+  sender_user_id   uuid,
+  sender_device_id uuid,
+  payload_ver      int,
+  payload          blob,
+  created_at       timestamp,  -- the app's clock, for display only
+  PRIMARY KEY ((conv_id, month_bucket), order_id)
+) WITH CLUSTERING ORDER BY (order_id DESC);

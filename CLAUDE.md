@@ -17,11 +17,15 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   sign-outs, renewal/expiry, limits, outage mode, forwarding one frame at a time to the chat handler.
   Requirements and the written schema (frames, close codes, envelope, Redis messages): `docs/GATEWAY.md`.
   Keep it in step with the code.
-- **Chat module** (`chat/`, phase 9 step 4): `create_conversation` (computed 1:1 `conv_id`, auth's user
-  check, `conversations` / `conversation_members` / `user_conversations` in Cassandra); `send` still
-  → `unavailable`. All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
-  `docs/CHAT.md`; keep it in step with the code. Next: step 5, `send` (PLAN.md §4, §5.1,
-  `docs/CASSANDRA.md` in chat-infra; contracts in ARCHITECTURE.md §5.6).
+- **Chat module** (`chat/`, phase 9 steps 4–5): `create_conversation` (computed 1:1 `conv_id`, auth's user
+  check, `conversations` / `conversation_members` / `user_conversations` in Cassandra); `send`
+  (membership check, one plain INSERT into `message_history`, ✓ = `result {msg_id, order_id}`;
+  `order_id` = a UUIDv7 made per send, its month = the history bucket; `payload` = base64, ≤ 512 KiB of
+  base64 text (≈ 384 KiB decoded); `created_at` = epoch ms within ±24 h; the gateway's frame limit after
+  `auth` is 520 KiB).
+  All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
+  `docs/CHAT.md`; keep it in step with the code. Next: step 6, fan-out to every device's inbox
+  (PLAN.md §4, §5.1, `docs/CASSANDRA.md` in chat-infra; contracts in ARCHITECTURE.md §5.6).
 - The gateway already treats chat as a separate service: it talks to it only through the chat backend
   (`gateway/backend.py`: `handle`, `available`). Chat unavailable 10 s in a row → every socket closed
   with 1013 and new ones refused until it is back (GATEWAY.md R7.6).
@@ -77,10 +81,22 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   `chat down` log line, `gateway_chat_down` 1); `start` → once Cassandra accepts connections, ~3 s until
   `/healthz` 200 and sockets are accepted (`chat up`); driver warnings appear once, not per retry;
   unknown type with `ref` → `unknown_type`, without → nothing.
+- **Send checks:** `send {conv_id, msg_id (a new UUIDv7), created_at (now in epoch ms), payload_ver 1,
+  payload (base64)}` by a member → `result {msg_id, order_id}`, the row in `docker compose exec cassandra
+  cqlsh -k chat -e "SELECT conv_id, month_bucket, order_id, msg_id, sender_user_id, sender_device_id,
+  payload_ver, created_at FROM message_history"` (`month_bucket` = this month, sender ids = the token's
+  `sub` / `did`, `created_at` = the sent time); a repeat → a second row, a new `order_id`; a user outside
+  the conversation (or an unknown `conv_id`) → `not_member`; a payload of exactly 524,288 base64
+  characters (512 KiB of text, 393,216 bytes decoded) → `result`, the next valid length (524,292) →
+  `too_large`; `created_at` 25 h off → `bad_created_at`; bad fields (msg_id
+  version 4, `created_at` as a string / `true`, `payload_ver` 0, unpadded or URL-safe base64) →
+  `invalid_request` + `field`; `docker compose stop cassandra` → `unavailable`; the log has `message
+  stored` with `conv_id` / `msg_id` / `order_id` and never the payload or `created_at`;
+  `chat_requests_total{type="send"}` on :9102.
 - **Gateway checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
   revoked → 4004; `PUBLISH gateway:e2e-gw '{"type":"close_device","device_id":"…"}'` → 4004; renewal after
-  `token/refresh`; ping/pong, `send` → `unavailable`+ref; flood → `rate_limited` ×10, 4007; a message above
-  64 KiB + 1 KiB → 1009; second socket → 4006 (a second gateway on 8003 with another POD_NAME/METRICS_PORT
+  `token/refresh`; ping/pong; flood → `rate_limited` ×10, 4007; a frame above 520 KiB → `frame_too_large`,
+  a message above 520 KiB + 1 KiB → 1009; second socket → 4006 (a second gateway on 8003 with another POD_NAME/METRICS_PORT
   for cross-pod); Redis outage (`docker compose stop redis` / `start`) → `auth_required` for tokens >120 s
   old, `resync` after recovery; `curl localhost:9102/metrics` (8002/metrics → 404).
 - **Expiry:** run auth with `ACCESS_TOKEN_TTL_SECONDS=30` and the gateway with `RENEWAL_GRACE_SECONDS=10`.
