@@ -48,7 +48,9 @@ src/chat_service/
     conversation_id.py  the 1:1 conversation id (permanent formula)
     conversations.py Cassandra rows: conversations, conversation_members, user_conversations,
                      message_history
-    users.py         auth-service's internal user check
+    devices.py       users' device lists for fan-out (devices:<user_id> in Redis, else auth-service)
+    inbox.py         device inboxes: the one writer of inbox_by_device (numbering, retries)
+    users.py         auth-service's internal API: the user check and a user's devices
 tests/             pytest; conftest.py holds the shared fixtures (real uvicorn + Redis, fake
                    auth-service, Cassandra fixtures); cql/schema.cql = the chat tables we use
 ```
@@ -127,7 +129,7 @@ All from env vars (a local `.env` file in development); see `src/chat_service/co
 | `CASSANDRA_KEYSPACE` | `chat` | |
 | `CASSANDRA_USERNAME`, `CASSANDRA_PASSWORD` | unset (no login) | both or neither; in the cluster from Secret `chat-db` |
 | Cassandra timers | see docs/CHAT.md C1 | `CASSANDRA_TIMEOUT_SECONDS` (2), `CASSANDRA_CONNECT_RETRY_SECONDS`, ... |
-| `AUTH_INTERNAL_URL` | `http://auth:8000` | auth-service's internal API (the user check) |
+| `AUTH_INTERNAL_URL` | `http://auth:8000` | auth-service's internal API (the user check, device lists) |
 | `INTERNAL_API_TOKEN` | required | the password sent in `X-Internal-Token`; in the cluster Secret `internal-api`, key `CHAT_SENDS` |
 | `AUTH_INTERNAL_TIMEOUT_SECONDS` | `2` | per call to the internal API |
 | `CHAT_UNAVAILABLE_GRACE_SECONDS` | `10` | chat unavailable this long: sockets closed with 1013, new ones refused (`CHAT_CHECK_INTERVAL_SECONDS` 1) |

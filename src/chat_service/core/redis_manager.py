@@ -1,7 +1,7 @@
 """RedisManager: the one way to Redis for the whole service (docs/GATEWAY.md R8).
 
 Infrastructure only: it knows Redis, not devices, sockets or keys. Others call its generic API and
-decide for themselves what a result means (gateway/registry.py, gateway/hub.py; later chat/).
+decide for themselves what a result means (gateway/registry.py, gateway/hub.py, chat/devices.py).
 
 It owns:
   the client         one redis-py client: per-call timeout (the socket timeouts), redis-py's own
@@ -208,6 +208,10 @@ class RedisManager:
 
     async def get(self, key: str) -> str | None:
         return cast("str | None", await self._call("get", lambda: self.client.get(key)))
+
+    async def getex(self, key: str, *, ex: int) -> str | None:
+        """GET that also sets the key's expiry to `ex` seconds (GETEX ... EX): None = no key."""
+        return cast("str | None", await self._call("getex", lambda: self.client.getex(key, ex=ex)))
 
     async def mget(self, keys: list[str]) -> list[str | None]:
         return cast("list[str | None]", await self._call("mget", lambda: self.client.mget(keys)))

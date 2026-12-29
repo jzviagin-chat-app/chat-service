@@ -1,6 +1,8 @@
 """The chat module (chat/module.py, docs/CHAT.md): requests, create_conversation's validation and
-flow (R2, R3), send's (§4), with a fake store and a fake auth-service."""
+flow (R2, R3), send's (§4) and its fan-out (§5), with a fake store, fake device lists, fake inboxes
+and a fake auth-service."""
 
+import asyncio
 import base64
 import uuid
 from collections.abc import Collection
@@ -11,9 +13,12 @@ import pytest
 
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import NewMessage, uuid7_month_bucket, uuid7_time
+from chat_service.chat.devices import DeviceList, DeviceSource
+from chat_service.chat.inbox import InboxAttemptsExhausted, InboxPosition
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraUnavailable
+from tests.conftest import eventually
 
 CALLER = uuid.UUID("0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f")
 OTHER = uuid.UUID("0193f0a2-1111-7222-9333-444455556666")
@@ -65,6 +70,54 @@ class FakeUsers:
         return UserCheck(self.statuses.get(user_id, UserStatus.UNKNOWN))
 
 
+DEVICE = uuid.UUID("0193f0a2-2222-7333-8444-555566667777")  # the sending device
+CALLER_TABLET = uuid.UUID("0193f0a2-2222-7333-8444-000000000001")
+OTHER_PHONE = uuid.UUID("0193f0a2-2222-7333-8444-000000000002")
+OTHER_TABLET = uuid.UUID("0193f0a2-2222-7333-8444-000000000003")
+
+
+class FakeDevices:
+    """DeviceLists: `lists` per user (default: from Redis, CALLER's two devices and OTHER's two);
+    `asked` = the users asked for."""
+
+    def __init__(self) -> None:
+        self.lists: dict[uuid.UUID, DeviceList] = {
+            CALLER: DeviceList(DeviceSource.REDIS, (DEVICE, CALLER_TABLET)),
+            OTHER: DeviceList(DeviceSource.REDIS, (OTHER_PHONE, OTHER_TABLET)),
+        }
+        self.asked: list[uuid.UUID] = []
+
+    async def of_user(self, user_id: uuid.UUID) -> DeviceList:
+        self.asked.append(user_id)
+        return self.lists.get(user_id, DeviceList(DeviceSource.AUTH_UNKNOWN_USER))
+
+
+class FakeInboxes:
+    """Inboxes: `written` = (device, message) per inbox row; `fail_for` makes a device's write
+    raise; while `gate` is set and not released, every write waits for it."""
+
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls  # the store's: shows the order of history and inbox writes
+        self.written: list[tuple[uuid.UUID, NewMessage]] = []
+        self.fail_for: dict[uuid.UUID, Exception] = {}
+        self.gate: asyncio.Event | None = None
+        self.started = 0
+
+    async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
+        self.calls.append("inbox")
+        self.started += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        if device_id in self.fail_for:
+            raise self.fail_for[device_id]
+        self.written.append((device_id, message))
+        return InboxPosition(uuid.uuid4(), len(self.written))
+
+    @property
+    def devices(self) -> list[uuid.UUID]:
+        return sorted(device for device, _ in self.written)
+
+
 @pytest.fixture
 def store() -> FakeStore:
     return FakeStore()
@@ -76,11 +129,39 @@ def users() -> FakeUsers:
 
 
 @pytest.fixture
-def chat(store: FakeStore, users: FakeUsers) -> ChatModule:
-    return ChatModule(store, users, available=lambda: True, now=lambda: NOW)
+def devices() -> FakeDevices:
+    return FakeDevices()
 
 
-DEVICE = uuid.UUID("0193f0a2-2222-7333-8444-555566667777")
+@pytest.fixture
+def inboxes(store: FakeStore) -> FakeInboxes:
+    return FakeInboxes(store.calls)
+
+
+def make_chat(
+    store: FakeStore,
+    users: FakeUsers,
+    devices: FakeDevices | None = None,
+    inboxes: FakeInboxes | None = None,
+    **options: Any,
+) -> ChatModule:
+    """A ChatModule on the fakes (new device lists / inboxes unless given); `options` as
+    ChatModule's (available defaults to True)."""
+    options.setdefault("available", lambda: True)
+    return ChatModule(
+        store,
+        users,
+        devices=devices or FakeDevices(),
+        inboxes=inboxes or FakeInboxes(store.calls),
+        **options,
+    )
+
+
+@pytest.fixture
+def chat(
+    store: FakeStore, users: FakeUsers, devices: FakeDevices, inboxes: FakeInboxes
+) -> ChatModule:
+    return make_chat(store, users, devices, inboxes, now=lambda: NOW)
 
 
 async def ask(
@@ -317,15 +398,19 @@ def order_ids() -> list[uuid.UUID]:
 
 
 @pytest.fixture
-def send_chat(store: FakeStore, users: FakeUsers, order_ids: list[uuid.UUID]) -> ChatModule:
+def send_chat(
+    store: FakeStore,
+    users: FakeUsers,
+    devices: FakeDevices,
+    inboxes: FakeInboxes,
+    order_ids: list[uuid.UUID],
+) -> ChatModule:
     def new_order_id() -> uuid.UUID:
         order_ids.append(ORDER_ID)
         return ORDER_ID
 
     store.rows[CONV] = {CALLER, OTHER}
-    return ChatModule(
-        store, users, available=lambda: True, now=lambda: NOW, new_order_id=new_order_id
-    )
+    return make_chat(store, users, devices, inboxes, now=lambda: NOW, new_order_id=new_order_id)
 
 
 def invalid(field: str, message: str) -> dict[str, Any]:
@@ -349,7 +434,7 @@ async def test_a_send_is_stored_and_answered(
         "order_id": str(ORDER_ID),
     }
     assert order_ids == [ORDER_ID]  # made once
-    assert store.calls == ["members", "add_message"]
+    assert store.calls == ["members", "add_message"] + ["inbox"] * 4  # history first
     assert users.asked == []  # no auth call: no blocked / deleted check
     assert store.messages == [
         NewMessage(
@@ -393,7 +478,7 @@ async def test_an_order_id_is_made_even_for_a_refused_send(
 
 async def test_the_default_order_id_is_a_new_uuid7(store: FakeStore, users: FakeUsers) -> None:
     store.rows[CONV] = {CALLER, OTHER}
-    chat = ChatModule(store, users, available=lambda: True)
+    chat = make_chat(store, users)
     before = datetime.now(UTC)
     reply = await ask(chat, send_frame(created_at=int(before.timestamp() * 1000)))
     order_id = uuid.UUID(reply["order_id"])
@@ -540,7 +625,7 @@ async def test_created_at_keeps_its_exact_millisecond(store: FakeStore, users: F
     ms = 1798406629123  # 2026-12-27 21:23:49.123 UTC
     store.rows[CONV] = {CALLER, OTHER}
     now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
-    chat = ChatModule(store, users, available=lambda: True, now=lambda: now)
+    chat = make_chat(store, users, now=lambda: now)
     assert (await ask(chat, send_frame(created_at=ms)))["type"] == "result"
     stored = store.messages[0].created_at
     assert stored == datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms)
@@ -598,7 +683,7 @@ async def test_a_cassandra_failure_in_send_is_unavailable(
 async def test_send_dev_names_the_storage_error(store: FakeStore, users: FakeUsers) -> None:
     store.rows[CONV] = {CALLER, OTHER}
     store.fail_on = "add_message"
-    chat = ChatModule(store, users, available=lambda: True, debug=True, now=lambda: NOW)
+    chat = make_chat(store, users, debug=True, now=lambda: NOW)
     reply = await ask(chat, send_frame())
     assert reply["message"] == "storage unavailable: TimeoutError"
 
@@ -611,6 +696,173 @@ async def test_send_without_ref_has_no_ref(send_chat: ChatModule) -> None:
         "msg_id": str(MSG_ID),
         "order_id": str(ORDER_ID),
     }
+
+
+# ---- fan-out (docs/CHAT.md §5) ----
+
+
+async def test_every_device_of_both_members_gets_an_inbox_row(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes, store: FakeStore
+) -> None:
+    reply = await ask(send_chat, send_frame())
+    assert reply == {
+        "type": "result",
+        "ref": "r1",
+        "msg_id": str(MSG_ID),
+        "order_id": str(ORDER_ID),
+    }
+    assert sorted(devices.asked) == sorted([CALLER, OTHER])
+    # the sending device included (its app drops its own copy by msg_id)
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET, OTHER_PHONE, OTHER_TABLET])
+    assert all(message is store.messages[0] for _, message in inboxes.written)  # the same message
+
+
+async def test_the_sending_device_is_added_when_its_list_lacks_it(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    devices.lists[CALLER] = DeviceList(DeviceSource.REDIS, (CALLER_TABLET,))  # cache lagging
+    assert (await ask(send_chat, send_frame()))["type"] == "result"
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET, OTHER_PHONE, OTHER_TABLET])
+
+
+async def test_a_device_in_two_lists_gets_one_row(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    devices.lists[OTHER] = DeviceList(DeviceSource.AUTH, (OTHER_PHONE, DEVICE, OTHER_PHONE))
+    assert (await ask(send_chat, send_frame()))["type"] == "result"
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET, OTHER_PHONE])
+
+
+async def test_a_chat_with_yourself_fans_out_to_your_devices(
+    store: FakeStore, users: FakeUsers, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    self_conv = direct_conversation_id(CALLER, CALLER)
+    store.rows[self_conv] = {CALLER}
+    chat = make_chat(store, users, devices, inboxes, now=lambda: NOW)
+    assert (await ask(chat, send_frame(conv_id=str(self_conv))))["type"] == "result"
+    assert devices.asked == [CALLER]  # one member: one list
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET])
+
+
+async def test_an_unknown_recipient_has_no_devices_and_the_send_succeeds(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    devices.lists[OTHER] = DeviceList(DeviceSource.AUTH_UNKNOWN_USER)  # auth's 404
+    assert (await ask(send_chat, send_frame()))["type"] == "result"
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET])
+
+
+async def test_no_devices_at_all_still_writes_the_senders_row(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    devices.lists[CALLER] = DeviceList(DeviceSource.REDIS, ())
+    devices.lists[OTHER] = DeviceList(DeviceSource.REDIS, ())
+    assert (await ask(send_chat, send_frame()))["type"] == "result"
+    assert inboxes.devices == [DEVICE]
+
+
+DEVICE_LIST_FAILED = {
+    "type": "error",
+    "ref": "r1",
+    "error": "unavailable",
+    "message": "device list failed",
+}
+
+
+async def test_a_failed_device_list_is_unavailable(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes, store: FakeStore
+) -> None:
+    devices.lists[OTHER] = DeviceList(DeviceSource.FAILED, failure="auth-service answered 429")
+    assert await ask(send_chat, send_frame()) == DEVICE_LIST_FAILED
+    assert len(store.messages) == 1  # the history row stays (the resend is dropped by msg_id)
+    assert inboxes.written == []  # no inbox is written without every list
+
+
+async def test_dev_names_the_device_list_failure(
+    dev_chat: ChatModule, devices: FakeDevices, store: FakeStore
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    devices.lists[OTHER] = DeviceList(DeviceSource.FAILED, failure="ConnectTimeout")
+    reply = await ask(dev_chat, send_frame())
+    assert reply["message"] == "device list failed: ConnectTimeout"
+
+
+def timed_out_batch() -> CassandraCallFailed:
+    error = CassandraCallFailed("batch")
+    error.__cause__ = TimeoutError()
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [
+        (timed_out_batch(), "TimeoutError"),
+        (CassandraUnavailable("open"), "cassandra: open"),
+        (InboxAttemptsExhausted("10 attempts"), "inbox: 10 attempts"),
+    ],
+)
+async def test_a_failed_inbox_write_is_unavailable(
+    store: FakeStore,
+    users: FakeUsers,
+    devices: FakeDevices,
+    inboxes: FakeInboxes,
+    error: Exception,
+    cause: str,
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    inboxes.fail_for[OTHER_TABLET] = error
+    chat = make_chat(store, users, devices, inboxes, now=lambda: NOW)
+    assert await ask(chat, send_frame()) == STORAGE_UNAVAILABLE
+    # the other devices' writes still ran to the end (none is left running after the answer)
+    assert inboxes.devices == sorted([DEVICE, CALLER_TABLET, OTHER_PHONE])
+    dev = make_chat(store, users, devices, inboxes, debug=True, now=lambda: NOW)
+    assert (await ask(dev, send_frame()))["message"] == f"storage unavailable: {cause}"
+
+
+async def test_a_bug_in_an_inbox_write_is_raised(
+    send_chat: ChatModule, inboxes: FakeInboxes
+) -> None:
+    inboxes.fail_for[OTHER_PHONE] = KeyError("bug")
+    with pytest.raises(KeyError):  # the gateway logs it and answers unavailable
+        await ask(send_chat, send_frame())
+
+
+async def test_the_result_comes_only_after_every_inbox_is_written(
+    send_chat: ChatModule, inboxes: FakeInboxes
+) -> None:
+    inboxes.gate = asyncio.Event()
+    answer = asyncio.create_task(ask(send_chat, send_frame()))
+
+    async def all_started() -> bool:
+        return inboxes.started == 4
+
+    await eventually(all_started)  # the four writes run at the same time
+    await asyncio.sleep(0.05)
+    assert not answer.done()  # no ✓ while they are waiting
+    inboxes.gate.set()
+    assert (await answer)["type"] == "result"
+    assert len(inboxes.written) == 4
+
+
+async def test_no_fan_out_for_a_refused_send(
+    send_chat: ChatModule, devices: FakeDevices, inboxes: FakeInboxes, store: FakeStore
+) -> None:
+    await ask(send_chat, send_frame(), caller=uuid.UUID("0193f0a2-4444-7555-8666-777788889999"))
+    store.fail_on = "add_message"
+    assert await ask(send_chat, send_frame()) == STORAGE_UNAVAILABLE
+    assert devices.asked == [] and inboxes.written == []
+
+
+async def test_the_log_line_has_ids_and_the_device_count_only(
+    send_chat: ChatModule, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="chat_service.chat.module")
+    await ask(send_chat, send_frame())
+    [record] = [r for r in caplog.records if r.getMessage() == "message stored"]
+    assert record.devices == 4  # type: ignore[attr-defined]
+    assert record.msg_id == str(MSG_ID)  # type: ignore[attr-defined]
+    assert b64(b"opaque bytes") not in str(record.__dict__)
+    assert "created_at" not in record.__dict__
 
 
 # ---- other frames, health ----
@@ -628,8 +880,10 @@ TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 
 
 @pytest.fixture
-def dev_chat(store: FakeStore, users: FakeUsers) -> ChatModule:
-    return ChatModule(store, users, available=lambda: True, debug=True, now=lambda: NOW)
+def dev_chat(
+    store: FakeStore, users: FakeUsers, devices: FakeDevices, inboxes: FakeInboxes
+) -> ChatModule:
+    return make_chat(store, users, devices, inboxes, debug=True, now=lambda: NOW)
 
 
 async def test_dev_names_the_auth_failure(dev_chat: ChatModule, users: FakeUsers) -> None:
@@ -715,7 +969,7 @@ async def test_no_valid_traceparent_no_trace_id(
 
 def test_available_follows_cassandra(store: FakeStore, users: FakeUsers) -> None:
     up = False
-    chat = ChatModule(store, users, available=lambda: up)
+    chat = make_chat(store, users, available=lambda: up)
     assert not chat.available()
     up = True
     assert chat.available()

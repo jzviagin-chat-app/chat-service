@@ -8,7 +8,9 @@ It never imports `chat_service.gateway`; it has no sockets and no token checks. 
 
 Its data is in Cassandra (keyspace `chat`, tables in chat-infra `manual/cassandra-schema.yaml`), reached
 only through the generic `CassandraManager` (`core/cassandra_manager.py`, C1 below). Other users are
-checked with auth-service's internal user check (ARCHITECTURE.md §5.4).
+checked with auth-service's internal user check (ARCHITECTURE.md §5.4). Users' device lists come from
+`devices:<user_id>` in Redis db 2, read through the process's one generic `RedisManager` (shared with the
+gateway; docs/GATEWAY.md R8), or from auth-service's internal devices endpoint (§5).
 
 Every timer and limit below is a setting (env var in brackets, default after it): see
 `src/chat_service/config.py`.
@@ -39,7 +41,7 @@ Requests are dispatched by a table (request type → handler); its keys are the 
 | Type | Answer |
 |---|---|
 | `create_conversation` | §2 |
-| `send` | §4 |
+| `send` | §4 (fan-out §5) |
 
 The gateway forwards only these types (docs/GATEWAY.md R7.5). Anything else that reaches the module
 anyway gets no answer (`[]`).
@@ -116,7 +118,8 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
      `bad_created_at`;
    - `chat_user_checks_total{outcome}`: auth-service user checks: `active`, `blocked`, `other` (another
      status), `unknown`, `check_failed`;
-   - `chat_cassandra_unavailable` (0/1): the Cassandra manager has no session yet or is open.
+   - `chat_cassandra_unavailable` (0/1): the Cassandra manager has no session yet or is open;
+   - the fan-out's metrics: F4.1.
 3. Traces: the request runs inside the gateway's span for the frame; the user check is a child span
    `auth.user_check`, each Cassandra query a child span `cassandra.execute` / `cassandra.batch` (the CQL
    text holds only `?` placeholders, never values).
@@ -134,7 +137,7 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 
 Request `{"type":"send","ref":…,"conv_id":…,"msg_id":…,"created_at":…,"payload_ver":…,"payload":…}` →
 `{"type":"result","ref":…,"msg_id":"<the request's msg_id>","order_id":"<uuid>"}` = ✓ (stored in the
-history; ARCHITECTURE.md §5.6). Fan-out to inboxes comes in step 6, delivery in step 7.
+history and in every device's inbox, §5; ARCHITECTURE.md §5.6). Delivery comes in step 7.
 
 ### S1. The order id
 1. `order_id` = a new UUIDv7 (`uuid.uuid7()`, server time), made once, when the handler starts (before
@@ -176,16 +179,117 @@ history; ARCHITECTURE.md §5.6). Fan-out to inboxes comes in step 6, delivery in
    `sender_user_id` = the envelope's `user_id`, `sender_device_id` = the envelope's `device_id`,
    `payload_ver`, `payload` (the decoded bytes), `created_at` (the app's time, as a timestamp).
    No dedup: a resend is stored again with a new `order_id` (the apps drop known `msg_id`s).
-4. Answer the `result`.
+4. Fan-out (§5): an inbox row for every device of every member. Then answer the `result`.
 5. Any Cassandra error or timeout in 2 or 3 → `error unavailable`, `storage unavailable` (dev: the cause
-   appended, §1); one attempt, no retry (the app keeps the message in its outbox and resends).
+   appended, §1); one attempt, no retry (the app keeps the message in its outbox and resends). Nothing
+   of §5 runs then.
 
 ### S4. Privacy and observability
-1. Logged per stored message: `message stored` with `conv_id`, `msg_id`, `order_id`. Never the payload
-   or `created_at`.
+1. Logged per stored message (after the fan-out): `message stored` with `conv_id`, `msg_id`,
+   `order_id` and `devices` (the number of inboxes written). Never the payload or `created_at`.
 2. Metrics: `chat_requests_total{type="send"}` (R4.2); traces as R4.3.
 3. Frame size: the gateway's limit after `auth` is 520 KiB (docs/GATEWAY.md R6.2): the largest payload
    (512 KiB of base64 text) + 8 KiB for the other fields (~250 bytes in a send frame).
+
+## 5. Fan-out (phase 9 step 6)
+
+After the history row (S3.3), `send` writes the message into the inbox of every device of every member of
+the conversation, the sending device included (its app drops its own copy by `msg_id`). ✓ (`result`) only
+after every inbox is written (PLAN.md §4.3, §5.1; ARCHITECTURE.md §5.4, §5.6). Delivery (publishing to the
+holders, `deliver` frames) is step 7: nothing is published yet.
+
+### F1. Flow
+1. Validation, membership check and the history row as before (S2, S3.1–S3.3), in that order.
+2. The device list of every member (F2), all members at the same time (`asyncio.gather`). A chat with
+   yourself has one member: one list.
+3. The devices = the union of the lists, plus the sending device (the envelope's `device_id`) even when
+   its own list lacks it (auth's cache may not have caught up with a fresh sign-in). A device in two lists
+   is written once.
+4. An inbox row for every device (F3), all devices at the same time (`asyncio.gather`), and wait for all
+   of them, also when one fails (none is left running after the answer).
+5. Every inbox written → the `result`.
+6. Failures (dev mode appends the cause after `": "`, §1):
+   - any member's device list failed (F2.4) → `error unavailable`, message `device list failed`; no inbox
+     is written;
+   - any inbox write failed (F3.6, F3.7) → `error unavailable`, message `storage unavailable`.
+   The history row (and, for an inbox failure, some inboxes) may already be written: the app keeps the
+   message in its outbox and resends it, which stores it again with a new `order_id`; apps drop the
+   duplicates by `msg_id` (no server-side dedup, accepted).
+7. A recipient auth doesn't know (`unknown_user`, a deleted account) has no devices: never a failed send.
+   A member with no devices at all gets no row (the history keeps the message for a new device).
+8. The whole send runs under the gateway's 10 s handler timeout (docs/GATEWAY.md): if it fires, the
+   gateway answers `unavailable` and cancels the handler; the app resends (duplicates as in 6).
+
+### F2. Device lists (`chat/devices.py`, ARCHITECTURE.md §5.4)
+1. `devices:<user_id>` is read with `GETEX devices:<user_id> EX 86400` (the read renews the key's 24 h
+   expiry, like auth's write), through the `RedisManager` (generic `getex(key, *, ex)`). chat never writes
+   or deletes the key (auth owns it).
+2. The value must be a JSON array of canonical lowercase UUID strings (8-4-4-4-12); `[]` = no devices.
+   Missing, not JSON, not an array, or any entry that isn't such a string → a miss.
+3. A miss, the `RedisManager` open (then Redis isn't touched at all), or the Redis call failing
+   (`RedisManagerError`; the manager counts the failure, docs/GATEWAY.md R8) → ask auth-service:
+   `GET {AUTH_INTERNAL_URL}/internal/users/{user_id}/devices`, header
+   `X-Internal-Token: INTERNAL_API_TOKEN`, timeout `AUTH_INTERNAL_TIMEOUT_SECONDS` (2). auth writes the
+   Redis key itself on a `200`.
+   - `200 {"device_ids":[…]}` (each a canonical UUID string) → that list;
+   - `404 {"error":"unknown_user"}` → no devices (not a failure);
+   - anything else (`401`, `422`, `429`, `5xx`, a `404` without that error, a `200` without a valid
+     `device_ids` list, a timeout, a network error) → the list failed.
+4. A failed list is a value (with the reason, e.g. `auth-service answered 429`, `ConnectTimeout`), not an
+   exception: the send answers `unavailable` / `device list failed` (F1.6). No retry: the app retries.
+5. No copy is kept in memory (PLAN.md open issue: a fallback list in memory, not built).
+
+### F3. The inbox write (`chat/inbox.py`, PLAN.md §5.1)
+The only code that writes `inbox_by_device` ("one entry point per kind of change"): one function writes
+one message into one device's inbox, with its number.
+1. Read the inbox's state: `SELECT last_seq, inbox_id FROM inbox_by_device WHERE device_id = ? LIMIT 1`
+   (a plain read; no row or `last_seq` null = no inbox).
+2. One conditional batch on the device's partition, every statement `USING TTL 2592000` (30 days, the
+   table's default, spelled out so `last_seq` / `inbox_id` expire in the same second as the newest row):
+   - an inbox (`last_seq` = N, `inbox_id` = I): `UPDATE inbox_by_device USING TTL ? SET last_seq = N+1,
+     inbox_id = I WHERE device_id = ? IF last_seq = N AND inbox_id = I` + `INSERT` of row N+1;
+   - no inbox: `UPDATE … SET last_seq = 1, inbox_id = <a new random UUIDv4> WHERE device_id = ?
+     IF last_seq = null` + `INSERT` of row 1. Racing writers: one wins, the losers' ids never exist and
+     they continue in the winner's inbox. Every new proposal gets a fresh id.
+   - The row: `device_id`, `inbox_seq`, `msg_id`, `conv_id`, `sender_user_id`, `sender_device_id`,
+     `payload_ver`, `payload`, `created_at`, `order_id` (the history row's values).
+   A number never exists without its message: no holes, so devices never skip.
+3. Applied → the message is at (`inbox_id`, `inbox_seq`) (returned, for step 7's `deliver`).
+4. Not applied (a lost race: another writer took the number) → the reply carries the current `last_seq`
+   and `inbox_id`: the next attempt uses them, without a read. A reply without both (e.g. the inbox
+   expired meanwhile) → read the state again (1).
+5. **Timeout = unknown result** (decided by the owner): the very same batch is sent again (same N, I and
+   proposed id), no SERIAL read-back. If the first one was in fact applied, the repeat is not applied,
+   returns the current values, and the message is written again at the next number: a harmless duplicate
+   (apps drop it by `msg_id`), never a hole. A timeout = the driver's `WriteTimeout` / `ReadTimeout`,
+   its client-side `OperationTimedOut`, or the manager's own safety-net timeout
+   (`CassandraCallFailed.timed_out`, C1.2).
+6. **At most 10 attempts** (`MAX_ATTEMPTS`, lost races and timeouts together) per device and message,
+   then the write fails (`InboxAttemptsExhausted`) → the send answers `unavailable`. A constant in
+   `chat/inbox.py` (with the TTL); the tests pass their own.
+7. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
+   no session, or open), or a call that certainly wasn't applied (`NoHostAvailable`, `Unavailable`, an
+   invalid query, …).
+8. Every call goes through the `CassandraManager`, so a timeout counts as a failed call there: 3 in a row
+   open it (C1.3; risk accepted by the owner). Serial consistency `LOCAL_SERIAL` (C1.2): one datacenter,
+   the same as `SERIAL`.
+9. Tested under load against the local Cassandra (`tests/test_inbox_cassandra.py`, in the normal run,
+   ~12 s): 50 writers × 20 messages on one device (numbers exactly 1..1000, each message at the number its
+   writer was told, `last_seq` = 1000, one `inbox_id`), 50 writers × 40 messages over 50 devices (the same
+   per device), and a restart after expiry (a 2 s TTL; then 50 writers at once → exactly one new inbox,
+   numbers 1..50). Duplicates are allowed only up to the number of timeouts.
+
+### F4. Observability
+1. Metrics (fixed label values only):
+   - `chat_device_lists_total{source}`: `redis`, `auth`, `auth_unknown_user`, `failed`;
+   - `chat_inbox_writes_total{outcome}`: one per device and message, `ok` or `failed`;
+   - `chat_inbox_lost_races_total`: batches not applied (another writer first);
+   - `chat_inbox_timeouts_total`: batches that timed out (resent while attempts remain).
+2. Traces: auth's devices endpoint is a child span `auth.user_devices`; each inbox batch a
+   `cassandra.batch` span, each state read a `cassandra.execute` span; the Redis `GETEX` is traced by the
+   Redis instrumentation.
+3. Logs: `device list request failed` with only the status code or the error type; `message stored`
+   with the device count (S4.1). Never payloads or the internal password.
 
 ---
 
@@ -207,7 +311,11 @@ state ("is Cassandra reachable") and a probe, and decides that state alone. Call
    has a session and not open. Until then every call
    raises `CassandraUnavailable` at once.
 2. **Calls.** `execute(cql, params)` runs one statement and returns its rows as dicts (an LWT's row has
-   `[applied]`); `execute_batch([(cql, params), …])` runs one LOGGED batch. Statements are prepared once
+   `[applied]`); `execute_batch([(cql, params), …])` runs one LOGGED batch and returns its rows too (a
+   conditional batch's row has `[applied]` and, when not applied, the current values of the columns in
+   its conditions). A failed call raises `CassandraCallFailed` (the driver's error chained); its
+   `timed_out` says whether the result is unknown (a `WriteTimeout` / `ReadTimeout`, the driver's
+   `OperationTimedOut`, or the manager's safety-net timeout) rather than certainly not applied. Statements are prepared once
    per process (on first use) and reused. Consistency `LOCAL_QUORUM`, serial consistency `LOCAL_SERIAL`,
    timeout `CASSANDRA_TIMEOUT_SECONDS` (2) per call. No retries inside a call.
 3. **Open / closed.** While open, every call raises `CassandraUnavailable` at once, without touching

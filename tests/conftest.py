@@ -141,19 +141,26 @@ class SigningKey:
 class FakeAuth:
     """auth-service's JWKS endpoint. `up = False` makes it unreachable; `fetches` counts calls.
     Also its internal user check: `users` maps user ids to "active" / "blocked" (others: 404);
-    `user_checks` counts the calls."""
+    `user_checks` counts the calls. And its device lists: `devices` maps user ids to their device
+    ids (others: 404 unknown_user); `device_list_calls` counts the calls."""
 
     keys: list[SigningKey] = field(default_factory=lambda: [SigningKey()])
     up: bool = True
     fetches: int = 0
     users: dict[str, str] = field(default_factory=dict)
     user_checks: int = 0
+    devices: dict[str, list[str]] = field(default_factory=dict)
+    device_list_calls: int = 0
 
     @property
     def key(self) -> SigningKey:
         return self.keys[0]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/internal/users/") and request.url.path.endswith(
+            "/devices"
+        ):
+            return self.device_list(request)
         if request.url.path.startswith("/internal/users/"):
             return self.user_check(request)
         self.fetches += 1
@@ -173,6 +180,16 @@ class FakeAuth:
         if status is None:
             return httpx.Response(404, json={"error": "unknown_user", "message": "no such user"})
         return httpx.Response(200, json={"user_id": user_id, "status": status})
+
+    def device_list(self, request: httpx.Request) -> httpx.Response:
+        self.device_list_calls += 1
+        if request.headers.get("X-Internal-Token") != INTERNAL_TOKEN:
+            return httpx.Response(401, json={"error": "unauthorized"})
+        user_id = request.url.path.removeprefix("/internal/users/").removesuffix("/devices")
+        devices = self.devices.get(user_id)
+        if devices is None:
+            return httpx.Response(404, json={"error": "unknown_user", "message": "no such user"})
+        return httpx.Response(200, json={"device_ids": devices})
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)

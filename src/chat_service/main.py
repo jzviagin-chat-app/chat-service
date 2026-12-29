@@ -15,6 +15,8 @@ from opentelemetry.trace import Tracer
 
 from chat_service.api import health
 from chat_service.chat.conversations import ConversationStore
+from chat_service.chat.devices import DeviceLists
+from chat_service.chat.inbox import Inboxes
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import AuthUsers
 from chat_service.config import Settings, get_settings
@@ -64,7 +66,8 @@ def make_cassandra_manager(settings: Settings, tracer: Tracer) -> CassandraManag
 
 
 def make_redis_manager(settings: Settings) -> RedisManager:
-    """The one RedisManager of the process (SHARED_REDIS_URL), with the gateway's timers."""
+    """The one RedisManager of the process (SHARED_REDIS_URL), with the gateway's timers. Used by
+    the gateway and by the chat module (device lists)."""
     return RedisManager(
         settings.shared_redis_url,
         call_timeout_seconds=settings.redis_timeout_seconds,
@@ -90,14 +93,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     auth_http = httpx.AsyncClient(
         timeout=settings.auth_internal_timeout_seconds, transport=make_auth_internal_transport()
     )
+    auth_users = AuthUsers(
+        auth_http,
+        settings.auth_internal_url,
+        settings.internal_api_token.get_secret_value(),
+        tracer,
+    )
     chat = ChatModule(
         ConversationStore(cassandra),
-        AuthUsers(
-            auth_http,
-            settings.auth_internal_url,
-            settings.internal_api_token.get_secret_value(),
-            tracer,
-        ),
+        auth_users,
+        # The one RedisManager, shared with the gateway (chat only reads devices:<user_id>).
+        devices=DeviceLists(redis, auth_users),
+        inboxes=Inboxes(cassandra),
         available=lambda: cassandra.available,
         debug=settings.environment == "dev",  # error messages say the exact cause
     )

@@ -42,3 +42,24 @@ CREATE TABLE IF NOT EXISTS message_history (
   created_at       timestamp,  -- the app's clock, for display only
   PRIMARY KEY ((conv_id, month_bucket), order_id)
 ) WITH CLUSTERING ORDER BY (order_id DESC);
+
+-- Per-device inbox: messages numbered 1, 2, 3, ... (inbox_seq) with no holes. The number and the
+-- message are written in one conditional batch (static last_seq + inbox_id), PLAN.md 5.1.
+CREATE TABLE IF NOT EXISTS inbox_by_device (
+  device_id        uuid,
+  inbox_seq        bigint,
+  msg_id           uuid,
+  conv_id          uuid,
+  sender_user_id   uuid,
+  sender_device_id uuid,
+  payload          blob,          -- ciphertext once E2E exists
+  created_at       timestamp,
+  last_seq         bigint STATIC, -- the newest number
+  inbox_id         uuid STATIC,   -- a new id when the inbox restarts after expiry
+  payload_ver      int,
+  order_id         uuid,          -- same value as in message_history
+  PRIMARY KEY ((device_id), inbox_seq)
+) WITH default_time_to_live = 2592000           -- 30 days for devices that stay offline
+  AND gc_grace_seconds = 10800                  -- single node, no repairs: short grace is safe
+  AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                    'compaction_window_unit': 'DAYS', 'compaction_window_size': 1};

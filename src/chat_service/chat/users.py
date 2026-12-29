@@ -1,9 +1,14 @@
-"""Other users, as auth-service knows them: its internal user check (ARCHITECTURE.md §5.4).
+"""Other users, as auth-service knows them: its internal API (ARCHITECTURE.md §5.4).
 
-GET {AUTH_INTERNAL_URL}/internal/users/{user_id}, header X-Internal-Token:
+The user check: GET {AUTH_INTERNAL_URL}/internal/users/{user_id}, header X-Internal-Token:
   200 {"user_id": ..., "status": "active" | "blocked"}   (more statuses later, e.g. "deleted")
   404 {"error": "unknown_user", ...}
   401 / 422 / 429 / 5xx: our problem or auth's, never the user's
+
+A user's devices: GET {AUTH_INTERNAL_URL}/internal/users/{user_id}/devices, same header:
+  200 {"device_ids": [...]}   (auth also writes the Redis key devices:<user_id>)
+  404 {"error": "unknown_user", ...}
+  401 / 422 / 429 / 5xx: as above
 """
 
 import enum
@@ -33,6 +38,38 @@ class UserStatus(enum.Enum):
 class UserCheck:
     status: UserStatus
     failure: str = ""  # CHECK_FAILED only: why, e.g. "auth-service answered 401", "ConnectTimeout"
+
+
+class DevicesStatus(enum.Enum):
+    FOUND = "found"  # the list (possibly empty)
+    UNKNOWN_USER = "unknown_user"  # no such user: no devices
+    FAILED = "failed"  # auth-service couldn't be asked or gave an unexpected answer
+
+
+@dataclass(frozen=True)
+class UserDevices:
+    status: DevicesStatus
+    device_ids: tuple[uuid.UUID, ...] = ()  # FOUND only
+    failure: str = ""  # FAILED only: why, e.g. "auth-service answered 429", "ReadTimeout"
+
+
+def parse_device_ids(value: object) -> tuple[uuid.UUID, ...] | None:
+    """A JSON array of device ids, each a canonical lowercase UUID string (8-4-4-4-12), as a
+    tuple; None when it is anything else (not a list, a non-string, another spelling)."""
+    if not isinstance(value, list):
+        return None
+    ids: list[uuid.UUID] = []
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        try:
+            parsed = uuid.UUID(item)
+        except ValueError:
+            return None
+        if str(parsed) != item:  # uuid.UUID also accepts upper case, braces, no hyphens
+            return None
+        ids.append(parsed)
+    return tuple(ids)
 
 
 class AuthUsers:
@@ -81,6 +118,35 @@ class AuthUsers:
         if response.status_code == 200:
             failure += " without a status"
         return UserCheck(UserStatus.CHECK_FAILED, failure)
+
+    async def devices(self, user_id: uuid.UUID) -> UserDevices:
+        """The user's active devices according to auth-service; FAILED (with the reason) when it
+        couldn't be asked or gave an unexpected answer. Never raises for a failed call. No
+        retry."""
+        with self._tracer.start_as_current_span("auth.user_devices", kind=trace.SpanKind.CLIENT):
+            return await self._ask_devices(user_id)
+
+    async def _ask_devices(self, user_id: uuid.UUID) -> UserDevices:
+        try:
+            response = await self._http.get(
+                f"{self._base_url}/internal/users/{user_id}/devices",
+                headers={"X-Internal-Token": self._token},
+            )
+        except httpx.HTTPError as e:  # timeouts and network errors
+            log.warning("device list request failed", extra={"error": type(e).__name__})
+            return UserDevices(DevicesStatus.FAILED, failure=type(e).__name__)
+        body = _json_object(response)
+        if response.status_code == 404 and body.get("error") == "unknown_user":
+            return UserDevices(DevicesStatus.UNKNOWN_USER)
+        device_ids = parse_device_ids(body.get("device_ids"))
+        if response.status_code == 200 and device_ids is not None:
+            return UserDevices(DevicesStatus.FOUND, device_ids)
+        # 401 (wrong password), 422, 429, 5xx, a 404 from a wrong URL, a 200 without a valid list.
+        log.warning("device list request failed", extra={"status_code": response.status_code})
+        failure = f"auth-service answered {response.status_code}"
+        if response.status_code == 200:
+            failure += " without a device list"
+        return UserDevices(DevicesStatus.FAILED, failure=failure)
 
 
 def _json_object(response: httpx.Response) -> dict[str, object]:

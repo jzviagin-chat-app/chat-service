@@ -35,7 +35,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Protocol
 
-from cassandra import ConsistencyLevel, ProtocolVersion
+from cassandra import ConsistencyLevel, OperationTimedOut, ProtocolVersion, Timeout
 from cassandra.auth import PlainTextAuthProvider
 from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
 from cassandra.io.libevreactor import LibevConnection
@@ -72,6 +72,18 @@ class CassandraUnavailable(CassandraManagerError):
 
 class CassandraCallFailed(CassandraManagerError):
     """The call reached the driver and failed (an error or a timeout); the cause is chained."""
+
+    @property
+    def timed_out(self) -> bool:
+        """The call timed out, so its result is unknown: a write may or may not have been applied.
+        Cassandra's own timeouts (WriteTimeout, ReadTimeout), the driver's client-side
+        OperationTimedOut, and our safety-net TimeoutError. Every other failure (NoHostAvailable,
+        Unavailable, an invalid query, ...) means the statement was not applied."""
+        return isinstance(self.__cause__, _TIMEOUT_ERRORS)
+
+
+# What a timed-out call raises (see CassandraCallFailed.timed_out).
+_TIMEOUT_ERRORS = (Timeout, OperationTimedOut, TimeoutError)
 
 
 # ---- what the manager needs from the driver (the tests pass fakes) ----
@@ -224,8 +236,13 @@ class CassandraManager:
             self._failures_in_a_row = 0
             return rows
 
-    async def execute_batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
-        """Several statements in one LOGGED batch (all of them are applied, eventually, or none)."""
+    async def execute_batch(
+        self, statements: Sequence[tuple[str, Sequence[Any]]]
+    ) -> list[dict[str, Any]]:
+        """Several statements in one LOGGED batch (all of them are applied, eventually, or none).
+        Its rows as dicts: none for a plain batch; a conditional batch (statements with IF, on one
+        partition) has one with `[applied]` and, when not applied, the current values of the
+        columns in its conditions."""
         with self._tracer.start_as_current_span(
             "cassandra.batch",
             kind=trace.SpanKind.CLIENT,
@@ -236,13 +253,14 @@ class CassandraManager:
                 prepared = [
                     (await self._prepare(session, cql), list(params)) for cql, params in statements
                 ]
-                await self._wait(
+                rows = await self._wait(
                     session.execute_async(session.batch(prepared), None, self._call_timeout)
                 )
             except Exception as e:
                 self._record_failure("batch")
                 raise CassandraCallFailed("batch") from e
             self._failures_in_a_row = 0
+            return rows
 
     def _usable(self) -> Session:
         if self._session is None or self._open:

@@ -3,14 +3,18 @@ they write, and that a repeated create keeps the stored first_bucket. The last t
 whole service: a socket, the gateway, the chat module, Cassandra and a fake auth-service."""
 
 import base64
+import json
 import uuid
 from datetime import UTC, datetime
 
 import pytest
 from httpx2 import AsyncClient
+from redis.asyncio import Redis
 
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import ConversationStore, month_bucket, uuid7_month_bucket
+from chat_service.chat.devices import DeviceList, DeviceSource
+from chat_service.chat.inbox import Inboxes
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraManager
@@ -37,9 +41,26 @@ class ActiveUsers:
         return UserCheck(UserStatus.ACTIVE)
 
 
-def make_chat(cassandra: CassandraManager, now: datetime = NOW) -> ChatModule:
+class KnownDevices:
+    """Device lists: `lists` per user (others: none)."""
+
+    def __init__(self) -> None:
+        self.lists: dict[uuid.UUID, tuple[uuid.UUID, ...]] = {}
+
+    async def of_user(self, user_id: uuid.UUID) -> DeviceList:
+        return DeviceList(DeviceSource.REDIS, self.lists.get(user_id, ()))
+
+
+def make_chat(
+    cassandra: CassandraManager, now: datetime = NOW, devices: KnownDevices | None = None
+) -> ChatModule:
     return ChatModule(
-        ConversationStore(cassandra), ActiveUsers(), available=lambda: True, now=lambda: now
+        ConversationStore(cassandra),
+        ActiveUsers(),
+        devices=devices or KnownDevices(),
+        inboxes=Inboxes(cassandra),
+        available=lambda: True,
+        now=lambda: now,
     )
 
 
@@ -127,7 +148,11 @@ async def test_a_chat_with_yourself(cassandra: CassandraManager) -> None:
 async def test_a_message_is_stored_in_the_history(cassandra: CassandraManager) -> None:
     a, b = uuid.uuid7(), uuid.uuid7()
     device = uuid.uuid7()
-    chat = make_chat(cassandra, now=datetime.now(UTC))  # created_at is checked against it
+    devices = KnownDevices()
+    a_tablet, b_phone = uuid.uuid7(), uuid.uuid7()
+    devices.lists = {a: (a_tablet,), b: (b_phone,)}  # the sending device isn't listed yet
+    # created_at is checked against `now`
+    chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
     conv_id = uuid.UUID(await create(chat, a, b))
     msg_id = uuid.uuid7()
     created_at_ms = int(datetime.now(UTC).timestamp() * 1000) - 1234
@@ -168,6 +193,24 @@ async def test_a_message_is_stored_in_the_history(cassandra: CassandraManager) -
             "created_at": created_at,
         }
     ]
+    # Fan-out: an inbox row for every device, the sending one included, with the same message.
+    for inbox_device in (device, a_tablet, b_phone):
+        [row] = await cassandra.execute(
+            "SELECT inbox_seq, msg_id, conv_id, order_id, sender_user_id, sender_device_id, "
+            "payload_ver, payload, created_at FROM inbox_by_device WHERE device_id = ?",
+            [inbox_device],
+        )
+        assert row == {
+            "inbox_seq": 1,
+            "msg_id": msg_id,
+            "conv_id": conv_id,
+            "order_id": order_id,
+            "sender_user_id": a,
+            "sender_device_id": device,
+            "payload_ver": 3,
+            "payload": payload,
+            "created_at": created_at,
+        }
 
 
 async def test_a_stranger_cannot_send(cassandra: CassandraManager) -> None:
@@ -213,10 +256,12 @@ async def cassandra_server_env(cassandra_keyspace: str) -> dict[str, str]:
 
 
 @needs_redis
-async def test_create_conversation_over_the_socket(
+async def test_create_conversation_and_send_over_the_socket(
     start_server: StartServer,
     connect_device: Connect,
     fake_auth: FakeAuth,
+    redis: Redis,
+    cassandra: CassandraManager,  # the test's own connection, to read the rows
     cassandra_server_env: dict[str, str],
 ) -> None:
     server = await start_server(**cassandra_server_env)
@@ -256,6 +301,23 @@ async def test_create_conversation_over_the_socket(
         "payload_ver": 1,
         "payload": base64.b64encode(b"hi").decode(),
     }
+    other_device = str(uuid.uuid7())
+    fake_auth.devices[other] = [other_device]  # the other user's list comes from auth (no key)
+    await redis.set(f"devices:{device.user_id}", json.dumps([device.device_id]), ex=100)
     await send(device.ws, send_frame)
     reply = await recv(device.ws, wait=10)
     assert reply["type"] == "result" and reply["msg_id"] == send_frame["msg_id"], reply
+    assert fake_auth.device_list_calls == 1  # the sender's list came from Redis
+    assert await redis.ttl(f"devices:{device.user_id}") > 86000  # GETEX renewed it
+    for inbox_device in (device.device_id, other_device):
+        rows = await cassandra.execute(
+            "SELECT inbox_seq, msg_id, order_id FROM inbox_by_device WHERE device_id = ?",
+            [uuid.UUID(inbox_device)],
+        )
+        assert rows == [
+            {
+                "inbox_seq": 1,
+                "msg_id": uuid.UUID(send_frame["msg_id"]),
+                "order_id": uuid.UUID(reply["order_id"]),
+            }
+        ]

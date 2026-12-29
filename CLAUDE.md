@@ -17,15 +17,22 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   sign-outs, renewal/expiry, limits, outage mode, forwarding one frame at a time to the chat handler.
   Requirements and the written schema (frames, close codes, envelope, Redis messages): `docs/GATEWAY.md`.
   Keep it in step with the code.
-- **Chat module** (`chat/`, phase 9 steps 4–5): `create_conversation` (computed 1:1 `conv_id`, auth's user
+- **Chat module** (`chat/`, phase 9 steps 4–6): `create_conversation` (computed 1:1 `conv_id`, auth's user
   check, `conversations` / `conversation_members` / `user_conversations` in Cassandra); `send`
-  (membership check, one plain INSERT into `message_history`, ✓ = `result {msg_id, order_id}`;
+  (membership check, one plain INSERT into `message_history`, then fan-out, ✓ = `result {msg_id, order_id}`
+  only after every inbox is written;
   `order_id` = a UUIDv7 made per send, its month = the history bucket; `payload` = base64, ≤ 512 KiB of
   base64 text (≈ 384 KiB decoded); `created_at` = epoch ms within ±24 h; the gateway's frame limit after
   `auth` is 520 KiB).
+  Fan-out (step 6, `docs/CHAT.md` §5): device lists of every member (`chat/devices.py`:
+  `GETEX devices:<user_id> EX 86400` through the shared RedisManager, else auth's
+  `/internal/users/{id}/devices`; `404` = no devices), plus the sending device; one inbox row per device
+  (`chat/inbox.py`, the only writer of `inbox_by_device`: one conditional batch per row, `last_seq` +
+  `inbox_id` static, TTL 30 days; lost race → the reply's values; timeout → the same batch again, a
+  duplicate at worst; at most 10 attempts). Device list failed → `unavailable` `device list failed`.
   All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
-  `docs/CHAT.md`; keep it in step with the code. Next: step 6, fan-out to every device's inbox
-  (PLAN.md §4, §5.1, `docs/CASSANDRA.md` in chat-infra; contracts in ARCHITECTURE.md §5.6).
+  `docs/CHAT.md`; keep it in step with the code. Next: step 7, deliver + sync (publish to the holders,
+  `deliver` frames, "everything after my cursor", acks; PLAN.md §4.3, ARCHITECTURE.md §5.6).
 - The gateway already treats chat as a separate service: it talks to it only through the chat backend
   (`gateway/backend.py`: `handle`, `available`). Chat unavailable 10 s in a row → every socket closed
   with 1013 and new ones refused until it is back (GATEWAY.md R7.6).
@@ -93,6 +100,18 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   `invalid_request` + `field`; `docker compose stop cassandra` → `unavailable`; the log has `message
   stored` with `conv_id` / `msg_id` / `order_id` and never the payload or `created_at`;
   `chat_requests_total{type="send"}` on :9102.
+- **Fan-out checks** (after re-running `schema.cql` on the `chat` keyspace: it adds `inbox_by_device`):
+  a send in a chat between two registered users → one inbox row per device of both users, the sending
+  device included: `docker compose exec cassandra cqlsh -k chat -e "SELECT device_id, inbox_seq, inbox_id,
+  last_seq, msg_id, order_id FROM inbox_by_device"` (`msg_id` / `order_id` = the `result`'s; the next
+  send to a device → `inbox_seq` + 1, same `inbox_id`; a device's first row starts a new `inbox_id` at 1);
+  `devices:<user_id>` in Redis db 2 is read and its TTL renewed to ~86400 (`TTL devices:<id>`), and a
+  missing key makes chat ask auth (auth writes the key); a sending device missing from its own list
+  still gets its row; a self-chat → only your devices; auth down / wrong `INTERNAL_API_TOKEN` with no
+  key → `unavailable` (`device list failed` in dev); Redis stopped → lists come from auth, the send
+  still succeeds; `docker compose stop cassandra` → `unavailable`; the log line `message stored` has
+  `devices` (the count); `chat_device_lists_total`, `chat_inbox_writes_total`,
+  `chat_inbox_lost_races_total`, `chat_inbox_timeouts_total` on :9102.
 - **Gateway checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
   revoked → 4004; `PUBLISH gateway:e2e-gw '{"type":"close_device","device_id":"…"}'` → 4004; renewal after
   `token/refresh`; ping/pong; flood → `rate_limited` ×10, 4007; a frame above 520 KiB → `frame_too_large`,

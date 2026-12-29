@@ -100,6 +100,9 @@ async def test_the_generic_calls(start_manager: StartManager, redis: Redis) -> N
     await manager.set("a", "1", ex=60)
     assert await manager.get("a") == "1"
     assert await redis.ttl("a") > 50
+    assert await manager.getex("a", ex=500) == "1"
+    assert await redis.ttl("a") > 450  # the expiry was renewed
+    assert await manager.getex("missing", ex=500) is None
     assert await manager.mget(["a", "missing"]) == ["1", None]
     script = manager.register_script("return redis.call('GET', KEYS[1]) .. ARGV[1]")
     assert await manager.run_script(script, ["a"], ["x"]) == "1x"
