@@ -6,7 +6,7 @@ Cassandra can't be used."""
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from chat_service.core.cassandra_manager import CassandraManager
 
@@ -27,8 +27,6 @@ _ADD_MESSAGE = (
     "sender_device_id, payload_ver, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
-UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-
 
 def month_bucket(now: datetime) -> int:
     """YYYYMM, e.g. 202612 (history partitions are per month)."""
@@ -37,7 +35,7 @@ def month_bucket(now: datetime) -> int:
 
 def uuid7_time(id_: uuid.UUID) -> datetime:
     """When a UUIDv7 was made (UTC, ms precision): its first 48 bits are Unix milliseconds."""
-    return UNIX_EPOCH + timedelta(milliseconds=id_.int >> 80)
+    return datetime.fromtimestamp(id_.time / 1000, tz=UTC)
 
 
 def uuid7_month_bucket(order_id: uuid.UUID) -> int:

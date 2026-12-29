@@ -536,7 +536,21 @@ async def test_created_at_within_24_h_is_accepted(
     assert store.messages[0].created_at == NOW + timedelta(milliseconds=offset)
 
 
-@pytest.mark.parametrize("created_at", [NOW_MS + DAY_MS + 1, NOW_MS - DAY_MS - 1, 0, -1, 10**30])
+async def test_created_at_keeps_its_exact_millisecond(store: FakeStore, users: FakeUsers) -> None:
+    ms = 1798406629123  # 2026-12-27 21:23:49.123 UTC
+    store.rows[CONV] = {CALLER, OTHER}
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    chat = ChatModule(store, users, available=lambda: True, now=lambda: now)
+    assert (await ask(chat, send_frame(created_at=ms)))["type"] == "result"
+    stored = store.messages[0].created_at
+    assert stored == datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms)
+    assert stored.microsecond == 123000
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [NOW_MS + DAY_MS + 1, NOW_MS - DAY_MS - 1, 0, -1, 10**20, -(10**20), 10**30, 10**400],
+)
 async def test_created_at_further_than_24_h_is_refused(
     send_chat: ChatModule, store: FakeStore, created_at: int
 ) -> None:

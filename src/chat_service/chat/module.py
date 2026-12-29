@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TypeGuard
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import UNIX_EPOCH, NewMessage
+from chat_service.chat.conversations import NewMessage
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManagerError
 from chat_service.core.metrics import CHAT_REQUESTS
@@ -257,10 +257,13 @@ def _decode_base64(text: str) -> bytes | None:
 
 def _from_epoch_ms(ms: int, now: datetime) -> datetime | None:
     """`ms` as a UTC datetime, or None when it is more than 24 h from `now`."""
-    now_ms = (now - UNIX_EPOCH) // timedelta(milliseconds=1)
-    if abs(ms - now_ms) > MAX_CLOCK_DIFFERENCE // timedelta(milliseconds=1):
+    try:
+        created = datetime.fromtimestamp(ms / 1000, tz=UTC)
+    except OverflowError, ValueError, OSError:  # far outside any clock (e.g. 10**20)
         return None
-    return UNIX_EPOCH + timedelta(milliseconds=ms)
+    if abs(created - now) > MAX_CLOCK_DIFFERENCE:
+        return None
+    return created
 
 
 # ---- failures ----
