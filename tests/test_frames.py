@@ -244,12 +244,17 @@ async def test_frames_are_forwarded_in_an_envelope(server: Server, connect_devic
     server.gateway.backend = FakeBackend(chat.handle)
     device = await connect_device(server)
     frame = {"type": "send", "ref": 1, "to": "someone", "extra": [1, 2]}
+    before_ms = int(time.time() * 1000)
     await send(device.ws, frame)
     assert await recv(device.ws) == {"type": "ack", "ref": 1}
+    after_ms = int(time.time() * 1000)
     [envelope] = chat.envelopes
     assert envelope["user_id"] == device.user_id
     assert envelope["device_id"] == device.device_id
     assert envelope["frame"] == frame  # as received, unknown fields included
+    # when the gateway stops waiting: now + HANDLER_TIMEOUT_SECONDS (10), epoch ms
+    assert type(envelope["deadline"]) is int
+    assert before_ms + 10_000 <= envelope["deadline"] <= after_ms + 10_000
 
 
 async def test_ping_and_auth_are_not_forwarded(

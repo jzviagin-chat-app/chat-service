@@ -46,6 +46,8 @@ Requests are dispatched by a table (request type → handler); its keys are the 
 The gateway forwards only these types (docs/GATEWAY.md R7.5). Anything else that reaches the module
 anyway gets no answer (`[]`).
 
+Every request runs within the envelope's deadline (§6).
+
 Error codes: `invalid_request`, `unknown_user`, `not_member`, `too_large`, `bad_created_at`,
 `unavailable`.
 
@@ -217,8 +219,9 @@ holders, `deliver` frames) is step 7: nothing is published yet.
    duplicates by `msg_id` (no server-side dedup, accepted).
 7. A recipient auth doesn't know (`unknown_user`, a deleted account) has no devices: never a failed send.
    A member with no devices at all gets no row (the history keeps the message for a new device).
-8. The whole send runs under the gateway's 10 s handler timeout (docs/GATEWAY.md): if it fires, the
-   gateway answers `unavailable` and cancels the handler; the app resends (duplicates as in 6).
+8. The whole send runs within the envelope's deadline (§6): when it runs out, the send stops (the
+   inbox writes and their retries are cancelled) and answers `unavailable` / `deadline exceeded`; the
+   app resends (duplicates as in 6).
 
 ### F2. Device lists (`chat/devices.py`, ARCHITECTURE.md §5.4)
 1. `devices:<user_id>` is read with `GETEX devices:<user_id> EX 86400` (the read renews the key's 24 h
@@ -296,6 +299,29 @@ one message into one device's inbox, with its number.
    Redis instrumentation.
 3. Logs: `device list request failed` with only the status code or the error type; `message stored`
    with the device count (S4.1). Never payloads or the internal password.
+
+## 6. The deadline (decided 2026-12-30)
+
+Chat is treated as a separate service from the gateway, so it can't rely on the gateway cancelling its
+work when the gateway stops waiting (that works only inside one process). It stops by itself.
+1. The envelope carries `deadline`: when the gateway stops waiting, epoch milliseconds UTC
+   (docs/GATEWAY.md §3; forwarded + `HANDLER_TIMEOUT_SECONDS`, 10 s).
+2. Every request (any type, in `ChatModule.handle`) runs until `deadline` minus a **500 ms margin**
+   (`DEADLINE_MARGIN`): so chat's own answer reaches the gateway before the gateway gives up.
+3. When that moment passes, the handler is cancelled, with everything it is waiting for (Cassandra
+   calls, auth calls, the inbox writes and their retries: nothing is left running), and the answer is
+   `error unavailable` with message `deadline exceeded` (dev: `: ran past the deadline` appended), with
+   `ref` and `trace_id` like every chat error, counted in `chat_requests_total{outcome="unavailable"}`.
+4. No time left at arrival (deadline − margin ≤ now): the same answer at once, without any work (dev:
+   `: no time left at arrival`).
+5. `deadline` missing, not a JSON integer (`true` / `false`, floats and strings don't count) or outside
+   any clock: a default of 10 s from arrival (`DEFAULT_BUDGET`, the gateway's default handler timeout),
+   minus the same margin.
+6. Partial writes before the deadline (e.g. the history row and some inboxes) stay, like after any other
+   `unavailable`: the app resends, the message is stored again with a new `order_id`, and apps drop the
+   duplicates by `msg_id`.
+7. The time comes from the module's clock (`now`, injected; the tests use a fixed one).
+8. Logged: `chat request deadline exceeded` with the request `type` only.
 
 ---
 

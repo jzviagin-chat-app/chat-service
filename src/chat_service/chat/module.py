@@ -44,6 +44,13 @@ MAX_PAYLOAD_BASE64_CHARS = 512 * 1024
 MAX_CLOCK_DIFFERENCE = timedelta(hours=24)  # created_at vs. the server's time
 MAX_PAYLOAD_VER = 2**31 - 1  # a Cassandra int
 
+# The deadline (docs/CHAT.md §6): every request stops by itself at the envelope's `deadline` minus
+# this margin, so chat's own answer reaches the gateway before the gateway gives up waiting.
+DEADLINE_MARGIN = timedelta(milliseconds=500)
+# Without a valid `deadline` in the envelope: this long from arrival (the gateway's default
+# handler timeout).
+DEFAULT_BUDGET = timedelta(seconds=10)
+
 
 class Store(Protocol):
     """chat/conversations.py's ConversationStore (the tests pass a fake)."""
@@ -125,7 +132,7 @@ class ChatModule:
         handler = self._handlers.get(kind) if isinstance(kind, str) else None
         if handler is None:
             return []  # the gateway forwards only the supported types
-        reply = await handler(envelope)
+        reply = await self._within_deadline(handler, envelope)
         if reply["type"] == "error":
             trace_id = _trace_id(envelope)
             if trace_id:
@@ -133,6 +140,28 @@ class ChatModule:
         outcome = "ok" if reply["type"] == "result" else reply["error"]
         CHAT_REQUESTS.labels(kind, outcome).inc()
         return [reply]
+
+    async def _within_deadline(self, handler: Handler, envelope: dict[str, Any]) -> Reply:
+        """Run the handler until the envelope's deadline minus DEADLINE_MARGIN (docs/CHAT.md §6).
+        When the time runs out, the handler is cancelled (with everything it awaits, e.g. inbox
+        retries) and the answer is `unavailable` / `deadline exceeded`; no time left at arrival:
+        that answer at once, without any work."""
+        frame: dict[str, Any] = envelope["frame"]
+        arrived = self._now()
+        stop_at = _deadline(envelope, arrived) - DEADLINE_MARGIN
+        seconds_left = (stop_at - arrived).total_seconds()
+        if seconds_left <= 0:
+            log.warning("chat request deadline exceeded", extra={"type": frame.get("type")})
+            return self._unavailable(frame, DEADLINE_EXCEEDED, "no time left at arrival")
+        try:
+            # asyncio.timeout ~ an AbortSignal.timeout() that also cancels the awaited work.
+            async with asyncio.timeout(seconds_left) as budget:
+                return await handler(envelope)
+        except TimeoutError:
+            if not budget.expired():
+                raise  # a TimeoutError from inside the handler, not our deadline
+            log.warning("chat request deadline exceeded", extra={"type": frame.get("type")})
+            return self._unavailable(frame, DEADLINE_EXCEEDED, "ran past the deadline")
 
     # ---- create_conversation (docs/CHAT.md §2) ----
 
@@ -334,6 +363,19 @@ def _from_epoch_ms(ms: int, now: datetime) -> datetime | None:
 STORAGE_UNAVAILABLE = "storage unavailable"
 USER_CHECK_FAILED = "user check failed"
 DEVICE_LIST_FAILED = "device list failed"
+DEADLINE_EXCEEDED = "deadline exceeded"
+
+
+def _deadline(envelope: dict[str, Any], arrived: datetime) -> datetime:
+    """The envelope's `deadline` (epoch ms, UTC) as a datetime; when it is missing or not a JSON
+    integer, DEFAULT_BUDGET from arrival."""
+    deadline = envelope.get("deadline")
+    if not _is_int(deadline):
+        return arrived + DEFAULT_BUDGET
+    try:
+        return datetime.fromtimestamp(deadline / 1000, tz=UTC)
+    except OverflowError, ValueError, OSError:  # far outside any clock
+        return arrived + DEFAULT_BUDGET
 
 
 def _storage_cause(error: CassandraManagerError) -> str:

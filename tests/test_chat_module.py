@@ -102,12 +102,17 @@ class FakeInboxes:
         self.fail_for: dict[uuid.UUID, Exception] = {}
         self.gate: asyncio.Event | None = None
         self.started = 0
+        self.cancelled = 0  # writes cancelled while waiting (the deadline)
 
     async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
         self.calls.append("inbox")
         self.started += 1
         if self.gate is not None:
-            await self.gate.wait()
+            try:
+                await self.gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
         if device_id in self.fail_for:
             raise self.fail_for[device_id]
         self.written.append((device_id, message))
@@ -169,7 +174,9 @@ async def ask(
     frame: dict[str, Any],
     caller: uuid.UUID = CALLER,
     traceparent: str | None = None,
+    deadline: Any = None,
 ) -> Any:
+    """The module's one answer to `frame`; `deadline` (epoch ms) is left out when None."""
     envelope: dict[str, Any] = {
         "user_id": str(caller),
         "device_id": str(DEVICE),
@@ -177,6 +184,8 @@ async def ask(
     }
     if traceparent is not None:
         envelope["traceparent"] = traceparent
+    if deadline is not None:
+        envelope["deadline"] = deadline
     replies = await chat.handle(envelope)
     assert len(replies) == 1, replies
     return replies[0]
@@ -863,6 +872,125 @@ async def test_the_log_line_has_ids_and_the_device_count_only(
     assert record.msg_id == str(MSG_ID)  # type: ignore[attr-defined]
     assert b64(b"opaque bytes") not in str(record.__dict__)
     assert "created_at" not in record.__dict__
+
+
+# ---- the deadline (docs/CHAT.md §6) ----
+
+DEADLINE_EXCEEDED = {
+    "type": "error",
+    "ref": "r1",
+    "error": "unavailable",
+    "message": "deadline exceeded",
+}
+
+
+class SlowStore(FakeStore):
+    """A store whose membership read never ends (until cancelled)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = False
+
+    async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]:
+        self.calls.append("members")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return set()
+
+
+@pytest.mark.parametrize("ms_after_now", [-60_000, 0, 499, 500])
+async def test_no_time_left_at_arrival_answers_at_once(
+    send_chat: ChatModule, store: FakeStore, ms_after_now: int
+) -> None:
+    # deadline - 500 ms margin <= now: no work at all
+    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + ms_after_now)
+    assert reply == DEADLINE_EXCEEDED
+    assert store.calls == []
+
+
+async def test_a_handler_running_past_the_deadline_is_stopped(users: FakeUsers) -> None:
+    store = SlowStore()
+    store.rows[CONV] = {CALLER, OTHER}
+    chat = make_chat(store, users, now=lambda: NOW)
+    started = asyncio.get_running_loop().time()
+    # 600 ms - the 500 ms margin = 100 ms of work
+    reply = await ask(chat, send_frame(), deadline=NOW_MS + 600, traceparent=TRACEPARENT)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert reply == {**DEADLINE_EXCEEDED, "trace_id": TRACE_ID}
+    assert store.cancelled  # the read was cancelled, not left running
+    assert 0.09 <= elapsed < 1
+
+
+async def test_the_deadline_applies_to_every_request_type(users: FakeUsers) -> None:
+    chat = make_chat(SlowStore(), users, now=lambda: NOW)
+    assert await ask(chat, create(), deadline=NOW_MS + 550) == DEADLINE_EXCEEDED
+
+
+async def test_the_deadline_cancels_the_inbox_writes(
+    send_chat: ChatModule, inboxes: FakeInboxes, store: FakeStore
+) -> None:
+    inboxes.gate = asyncio.Event()  # every write waits (like retrying) until cancelled
+    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + 600)
+    assert reply == DEADLINE_EXCEEDED
+    assert inboxes.started == 4 and inboxes.cancelled == 4  # nothing left running
+    assert inboxes.written == []
+    assert len(store.messages) == 1  # a partial write: the resend gives a duplicate (dropped)
+    current = asyncio.current_task()
+    assert [t for t in asyncio.all_tasks() if t is not current] == []
+
+
+async def test_a_deadline_in_time_changes_nothing(send_chat: ChatModule) -> None:
+    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + 10_000)
+    assert reply["type"] == "result"
+
+
+@pytest.mark.parametrize("deadline", [None, True, "1767000000000", 1.5e12, [1], 10**30])
+async def test_a_missing_or_invalid_deadline_gets_the_default_budget(
+    users: FakeUsers, monkeypatch: pytest.MonkeyPatch, deadline: Any
+) -> None:
+    from chat_service.chat import module
+
+    monkeypatch.setattr(module, "DEFAULT_BUDGET", timedelta(milliseconds=600))
+    store = SlowStore()
+    store.rows[CONV] = {CALLER, OTHER}
+    chat = make_chat(store, users, now=lambda: NOW)
+    started = asyncio.get_running_loop().time()
+    assert await ask(chat, send_frame(), deadline=deadline) == DEADLINE_EXCEEDED
+    assert asyncio.get_running_loop().time() - started < 1  # 600 ms - 500 ms margin
+
+
+def test_the_default_budget_and_margin() -> None:
+    from chat_service.chat import module
+
+    budget_and_margin = (module.DEFAULT_BUDGET, module.DEADLINE_MARGIN)
+    assert budget_and_margin == (timedelta(seconds=10), timedelta(milliseconds=500))
+
+
+async def test_dev_says_which_deadline_case(
+    store: FakeStore, users: FakeUsers, inboxes: FakeInboxes
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    dev = make_chat(store, users, inboxes=inboxes, debug=True, now=lambda: NOW)
+    reply = await ask(dev, send_frame(), deadline=NOW_MS)
+    assert reply["message"] == "deadline exceeded: no time left at arrival"
+    inboxes.gate = asyncio.Event()
+    reply = await ask(dev, send_frame(), deadline=NOW_MS + 600)
+    assert reply["message"] == "deadline exceeded: ran past the deadline"
+
+
+async def test_a_deadline_answer_is_counted(send_chat: ChatModule) -> None:
+    from prometheus_client import REGISTRY
+
+    def count() -> float:
+        labels = {"type": "send", "outcome": "unavailable"}
+        return REGISTRY.get_sample_value("chat_requests_total", labels) or 0.0
+
+    before = count()
+    await ask(send_chat, send_frame(), deadline=NOW_MS)
+    assert count() == before + 1
 
 
 # ---- other frames, health ----

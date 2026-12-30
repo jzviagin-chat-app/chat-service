@@ -200,6 +200,8 @@ accepted, unless the local list knows the device.
    order.
 2. One frame at a time per device: the next frame is not read until the backend answered.
 3. Backend timeout `HANDLER_TIMEOUT_SECONDS` (10), or it raises: `error unavailable` (+ `ref`).
+   The envelope carries the same moment as `deadline` (§3), so chat stops by itself before it; the
+   gateway's own timeout stays as the safety net.
    A raised error is logged with its type and the traceback's file:line locations only, never its
    message or variables (they could quote the frame).
    The socket stays open.
@@ -333,10 +335,15 @@ the gateway code doesn't change then.
 
 The gateway calls `handle` with one dict per forwarded frame and awaits a list of frames:
 ```json
-{"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "frame": {"type": "send", "ref": 7, "...": "..."}}
+{"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "deadline": 1767087330123, "frame": {"type": "send", "ref": 7, "...": "..."}}
 ```
 - `frame` is the app's frame as received (unknown fields included).
 - `traceparent` is present when known (the frame's span, or the app's own when tracing is off).
+- `deadline` (always present, decided 2026-12-30): when the gateway stops waiting for the answer, an
+  integer, epoch milliseconds UTC = the time the frame is forwarded + `HANDLER_TIMEOUT_SECONDS`. Chat
+  must answer before it and stops its own work by itself (docs/CHAT.md §6): chat is treated as a
+  separate service, so it can't rely on the gateway cancelling its work (that works only inside one
+  process). After the deadline the gateway answers `unavailable` itself (R7.3).
 - The answer is a list of frames (dicts) to send to this socket, in order; `[]` = nothing to send.
 
 - `frame.type` is one of the chat types of R7.5.
