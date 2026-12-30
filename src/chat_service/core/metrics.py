@@ -124,7 +124,8 @@ CHAT_DEVICE_LISTS = Counter(
 )
 CHAT_INBOX_WRITES = Counter(
     "chat_inbox_writes_total",
-    "Inbox rows written for fan-out (one per device and message), by outcome (ok, failed)",
+    "Inbox rows written for fan-out (one per device and message), by outcome (ok, failed, "
+    "cancelled: stopped by the request's deadline)",
     ["outcome"],
 )
 CHAT_INBOX_LOST_RACES = Counter(

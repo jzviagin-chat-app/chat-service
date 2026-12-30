@@ -25,12 +25,14 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   base64 text (≈ 384 KiB decoded); `created_at` = epoch ms within ±24 h; the gateway's frame limit after
   `auth` is 520 KiB).
   Fan-out (step 6, `docs/CHAT.md` §5): device lists of every member (`chat/devices.py`:
-  `GETEX devices:<user_id> EX 86400` through the shared RedisManager, else auth's
+  `GETEX devices:<user_id> EX 86400` through chat's own RedisManager instance, else auth's
   `/internal/users/{id}/devices`; `404` = no devices), plus the sending device; one inbox row per device
   (`chat/inbox.py`, the only writer of `inbox_by_device`: one conditional batch per row, `last_seq` +
   `inbox_id` static, TTL 30 days; lost race → the reply's values; timeout → the same batch again, a
   duplicate at worst; at most 50 lost races, each followed by a 0–20 ms random pause, and 10
-  timeouts, counted separately). Device list failed → `unavailable` `device list failed`.
+  timeouts, counted separately). Device list failed → `unavailable` `device list failed`; lost-race
+  limit → `inbox busy`. Every request has a time budget: `timeout_ms` from the gateway's envelope,
+  capped at 10 s, minus 500 ms → `deadline exceeded` (`docs/CHAT.md` §6).
   All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
   `docs/CHAT.md`; keep it in step with the code. Next: step 7, deliver + sync (publish to the holders,
   `deliver` frames, "everything after my cursor", acks; PLAN.md §4.3, ARCHITECTURE.md §5.6).

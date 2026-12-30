@@ -24,8 +24,10 @@ from chat_service.chat.inbox import (
     MAX_LOST_RACES,
     MAX_TIMEOUTS,
     InboxAttemptsExhausted,
+    InboxBusy,
     Inboxes,
     InboxPosition,
+    InboxTimedOut,
 )
 from chat_service.core.cassandra_manager import (
     CassandraCallFailed,
@@ -314,7 +316,7 @@ async def test_at_most_10_timeouts_without_pauses(
     wrapped = Wrapped(cassandra)
     wrapped.hooks = [time_out] * 20
     device = uuid.uuid7()
-    with pytest.raises(InboxAttemptsExhausted, match="10 timeouts"):
+    with pytest.raises(InboxTimedOut, match="10 timeouts"):
         await Inboxes(wrapped).add(device, message())
     assert wrapped.batches == MAX_TIMEOUTS == 10
     assert pauses.pauses == []  # only lost races pause
@@ -327,7 +329,7 @@ async def test_at_most_50_lost_races_with_a_pause_after_each(
     device = uuid.uuid7()
     wrapped = Wrapped(cassandra)
     wrapped.hooks = [others_win(cassandra, device)] * 60
-    with pytest.raises(InboxAttemptsExhausted, match="50 lost races"):
+    with pytest.raises(InboxBusy, match="50 lost races"):
         await Inboxes(wrapped).add(device, message())
     assert wrapped.batches == MAX_LOST_RACES == 50
     # a uniformly random 0-20 ms pause before every next attempt (none after the last one)
@@ -371,6 +373,30 @@ async def test_the_limits_and_the_pause_are_parameters(cassandra: CassandraManag
         await inboxes.add(device, message())
     assert wrapped.batches == 3
     assert time.monotonic() - started >= 0.1  # two pauses of 50 ms
+
+
+async def test_a_write_cancelled_by_the_deadline_is_counted_and_not_swallowed(
+    cassandra: CassandraManager,
+) -> None:
+    wrapped = Wrapped(cassandra)
+
+    async def hang(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
+        await asyncio.Event().wait()
+
+    wrapped.hooks = [hang]
+    before = counter("chat_inbox_writes_total", outcome="cancelled")
+    failed_before = counter("chat_inbox_writes_total", outcome="failed")
+    write = asyncio.create_task(Inboxes(wrapped).add(uuid.uuid7(), message()))
+    await eventually(lambda: _true(wrapped.batches == 1))
+    write.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await write  # the cancellation goes on up
+    assert counter("chat_inbox_writes_total", outcome="cancelled") == before + 1
+    assert counter("chat_inbox_writes_total", outcome="failed") == failed_before
+
+
+async def _true(value: bool) -> bool:
+    return value
 
 
 async def test_writes_are_counted(cassandra: CassandraManager) -> None:

@@ -207,6 +207,35 @@ async def test_without_channels_a_ping_closes_it(start_manager: StartManager) ->
     assert states.seen == [(True, "failures"), (False, "recovered")]
 
 
+async def test_start_without_waiting_returns_at_once_and_works_without_channels() -> None:
+    manager = make_manager()
+    manager.start_without_waiting()  # a plain call: no await, no PING first
+    try:
+        await manager.set("k", "v", ex=60)
+        assert await manager.getex("k", ex=60) == "v"
+    finally:
+        await manager.stop()
+
+
+async def test_started_without_waiting_while_redis_is_away_it_opens_then_recovers() -> None:
+    manager = make_manager(DEAD_REDIS_URL)  # nothing listens: every call fails at once
+    manager.start_without_waiting()
+    good = Redis.from_url(_TEST_REDIS, decode_responses=True)
+    try:
+        for _ in range(3):
+            with pytest.raises(RedisCallFailed):
+                await manager.getex("k", ex=60)
+        assert manager.is_open
+        with pytest.raises(RedisUnavailable):
+            await manager.getex("k", ex=60)  # skipped at once while open
+        dead, manager.client = manager.client, good  # Redis is back
+        await dead.aclose()
+        await manager.probe_round()  # nothing subscribed: a PING closes it
+        assert not manager.is_open
+    finally:
+        await manager.stop()
+
+
 async def test_a_raising_state_listener_is_logged_and_the_others_still_run(
     start_manager: StartManager, caplog: pytest.LogCaptureFixture
 ) -> None:

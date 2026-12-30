@@ -10,11 +10,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import NewMessage, uuid7_month_bucket, uuid7_time
 from chat_service.chat.devices import DeviceList, DeviceSource
-from chat_service.chat.inbox import InboxAttemptsExhausted, InboxPosition
+from chat_service.chat.inbox import InboxBusy, InboxPosition, InboxTimedOut
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraUnavailable
@@ -102,7 +103,7 @@ class FakeInboxes:
         self.fail_for: dict[uuid.UUID, Exception] = {}
         self.gate: asyncio.Event | None = None
         self.started = 0
-        self.cancelled = 0  # writes cancelled while waiting (the deadline)
+        self.cancelled = 0  # writes cancelled while waiting (the request's budget ran out)
 
     async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
         self.calls.append("inbox")
@@ -174,9 +175,9 @@ async def ask(
     frame: dict[str, Any],
     caller: uuid.UUID = CALLER,
     traceparent: str | None = None,
-    deadline: Any = None,
+    timeout_ms: Any = None,
 ) -> Any:
-    """The module's one answer to `frame`; `deadline` (epoch ms) is left out when None."""
+    """The module's one answer to `frame`; `timeout_ms` is left out of the envelope when None."""
     envelope: dict[str, Any] = {
         "user_id": str(caller),
         "device_id": str(DEVICE),
@@ -184,8 +185,8 @@ async def ask(
     }
     if traceparent is not None:
         envelope["traceparent"] = traceparent
-    if deadline is not None:
-        envelope["deadline"] = deadline
+    if timeout_ms is not None:
+        envelope["timeout_ms"] = timeout_ms
     replies = await chat.handle(envelope)
     assert len(replies) == 1, replies
     return replies[0]
@@ -807,7 +808,7 @@ def timed_out_batch() -> CassandraCallFailed:
     [
         (timed_out_batch(), "TimeoutError"),
         (CassandraUnavailable("open"), "cassandra: open"),
-        (InboxAttemptsExhausted("10 attempts"), "inbox: 10 attempts"),
+        (InboxTimedOut("10 timeouts"), "inbox: 10 timeouts"),
     ],
 )
 async def test_a_failed_inbox_write_is_unavailable(
@@ -874,7 +875,38 @@ async def test_the_log_line_has_ids_and_the_device_count_only(
     assert "created_at" not in record.__dict__
 
 
-# ---- the deadline (docs/CHAT.md §6) ----
+INBOX_BUSY = {"type": "error", "ref": "r1", "error": "unavailable", "message": "inbox busy"}
+
+
+async def test_the_lost_race_limit_is_inbox_busy(
+    store: FakeStore, users: FakeUsers, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    inboxes.fail_for[OTHER_PHONE] = InboxBusy("50 lost races")
+    chat = make_chat(store, users, devices, inboxes, now=lambda: NOW)
+    assert await ask(chat, send_frame()) == INBOX_BUSY
+    dev = make_chat(store, users, devices, inboxes, debug=True, now=lambda: NOW)
+    assert (await ask(dev, send_frame()))["message"] == "inbox busy: inbox: 50 lost races"
+
+
+@pytest.mark.parametrize(
+    "serious", [timed_out_batch(), CassandraUnavailable("open"), InboxTimedOut("10 timeouts")]
+)
+async def test_storage_unavailable_wins_over_inbox_busy(
+    store: FakeStore,
+    users: FakeUsers,
+    devices: FakeDevices,
+    inboxes: FakeInboxes,
+    serious: Exception,
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    inboxes.fail_for[OTHER_PHONE] = InboxBusy("50 lost races")
+    inboxes.fail_for[OTHER_TABLET] = serious
+    chat = make_chat(store, users, devices, inboxes, now=lambda: NOW)
+    assert await ask(chat, send_frame()) == STORAGE_UNAVAILABLE
+
+
+# ---- the time budget (docs/CHAT.md §6) ----
 
 DEADLINE_EXCEEDED = {
     "type": "error",
@@ -901,39 +933,41 @@ class SlowStore(FakeStore):
         return set()
 
 
-@pytest.mark.parametrize("ms_after_now", [-60_000, 0, 499, 500])
-async def test_no_time_left_at_arrival_answers_at_once(
-    send_chat: ChatModule, store: FakeStore, ms_after_now: int
+def elapsed_since(started: float) -> float:
+    return asyncio.get_running_loop().time() - started
+
+
+@pytest.mark.parametrize("timeout_ms", [1, 499, 500])
+async def test_no_budget_left_answers_at_once(
+    send_chat: ChatModule, store: FakeStore, timeout_ms: int
 ) -> None:
-    # deadline - 500 ms margin <= now: no work at all
-    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + ms_after_now)
-    assert reply == DEADLINE_EXCEEDED
+    # timeout_ms - 500 ms margin <= 0: no work at all
+    assert await ask(send_chat, send_frame(), timeout_ms=timeout_ms) == DEADLINE_EXCEEDED
     assert store.calls == []
 
 
-async def test_a_handler_running_past_the_deadline_is_stopped(users: FakeUsers) -> None:
+async def test_a_handler_running_past_its_budget_is_stopped(users: FakeUsers) -> None:
     store = SlowStore()
     store.rows[CONV] = {CALLER, OTHER}
     chat = make_chat(store, users, now=lambda: NOW)
     started = asyncio.get_running_loop().time()
-    # 600 ms - the 500 ms margin = 100 ms of work
-    reply = await ask(chat, send_frame(), deadline=NOW_MS + 600, traceparent=TRACEPARENT)
-    elapsed = asyncio.get_running_loop().time() - started
+    # 600 ms - the 500 ms margin = 100 ms of work, timed from arrival
+    reply = await ask(chat, send_frame(), timeout_ms=600, traceparent=TRACEPARENT)
     assert reply == {**DEADLINE_EXCEEDED, "trace_id": TRACE_ID}
     assert store.cancelled  # the read was cancelled, not left running
-    assert 0.09 <= elapsed < 1
+    assert 0.09 <= elapsed_since(started) < 1
 
 
-async def test_the_deadline_applies_to_every_request_type(users: FakeUsers) -> None:
+async def test_the_budget_applies_to_every_request_type(users: FakeUsers) -> None:
     chat = make_chat(SlowStore(), users, now=lambda: NOW)
-    assert await ask(chat, create(), deadline=NOW_MS + 550) == DEADLINE_EXCEEDED
+    assert await ask(chat, create(), timeout_ms=550) == DEADLINE_EXCEEDED
 
 
-async def test_the_deadline_cancels_the_inbox_writes(
+async def test_the_budget_cancels_the_inbox_writes(
     send_chat: ChatModule, inboxes: FakeInboxes, store: FakeStore
 ) -> None:
     inboxes.gate = asyncio.Event()  # every write waits (like retrying) until cancelled
-    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + 600)
+    reply = await ask(send_chat, send_frame(), timeout_ms=600)
     assert reply == DEADLINE_EXCEEDED
     assert inboxes.started == 4 and inboxes.cancelled == 4  # nothing left running
     assert inboxes.written == []
@@ -942,55 +976,118 @@ async def test_the_deadline_cancels_the_inbox_writes(
     assert [t for t in asyncio.all_tasks() if t is not current] == []
 
 
-async def test_a_deadline_in_time_changes_nothing(send_chat: ChatModule) -> None:
-    reply = await ask(send_chat, send_frame(), deadline=NOW_MS + 10_000)
-    assert reply["type"] == "result"
+async def test_a_budget_in_time_changes_nothing(send_chat: ChatModule) -> None:
+    assert (await ask(send_chat, send_frame(), timeout_ms=10_000))["type"] == "result"
 
 
-@pytest.mark.parametrize("deadline", [None, True, "1767000000000", 1.5e12, [1], 10**30])
-async def test_a_missing_or_invalid_deadline_gets_the_default_budget(
-    users: FakeUsers, monkeypatch: pytest.MonkeyPatch, deadline: Any
+@pytest.mark.parametrize("timeout_ms", [None, True, "10000", 600.0, [600], 0, -5])
+async def test_a_missing_or_invalid_timeout_gets_the_max_budget(
+    users: FakeUsers, monkeypatch: pytest.MonkeyPatch, timeout_ms: Any
 ) -> None:
     from chat_service.chat import module
 
-    monkeypatch.setattr(module, "DEFAULT_BUDGET", timedelta(milliseconds=600))
+    monkeypatch.setattr(module, "MAX_BUDGET", timedelta(milliseconds=600))
     store = SlowStore()
     store.rows[CONV] = {CALLER, OTHER}
     chat = make_chat(store, users, now=lambda: NOW)
     started = asyncio.get_running_loop().time()
-    assert await ask(chat, send_frame(), deadline=deadline) == DEADLINE_EXCEEDED
-    assert asyncio.get_running_loop().time() - started < 1  # 600 ms - 500 ms margin
+    assert await ask(chat, send_frame(), timeout_ms=timeout_ms) == DEADLINE_EXCEEDED
+    assert 0.09 <= elapsed_since(started) < 1  # 600 ms - 500 ms margin
 
 
-def test_the_default_budget_and_margin() -> None:
+async def test_chat_caps_the_budget_whatever_the_gateway_sends(
+    users: FakeUsers, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from chat_service.chat import module
 
-    budget_and_margin = (module.DEFAULT_BUDGET, module.DEADLINE_MARGIN)
+    monkeypatch.setattr(module, "MAX_BUDGET", timedelta(milliseconds=600))
+    store = SlowStore()
+    store.rows[CONV] = {CALLER, OTHER}
+    chat = make_chat(store, users, now=lambda: NOW)
+    started = asyncio.get_running_loop().time()
+    assert await ask(chat, send_frame(), timeout_ms=3_600_000) == DEADLINE_EXCEEDED
+    assert elapsed_since(started) < 1
+
+
+def test_the_max_budget_and_margin() -> None:
+    from chat_service.chat import module
+
+    budget_and_margin = (module.MAX_BUDGET, module.DEADLINE_MARGIN)
     assert budget_and_margin == (timedelta(seconds=10), timedelta(milliseconds=500))
 
 
-async def test_dev_says_which_deadline_case(
+async def test_dev_says_which_budget_case(
     store: FakeStore, users: FakeUsers, inboxes: FakeInboxes
 ) -> None:
     store.rows[CONV] = {CALLER, OTHER}
     dev = make_chat(store, users, inboxes=inboxes, debug=True, now=lambda: NOW)
-    reply = await ask(dev, send_frame(), deadline=NOW_MS)
+    reply = await ask(dev, send_frame(), timeout_ms=500)
     assert reply["message"] == "deadline exceeded: no time left at arrival"
     inboxes.gate = asyncio.Event()
-    reply = await ask(dev, send_frame(), deadline=NOW_MS + 600)
+    reply = await ask(dev, send_frame(), timeout_ms=600)
     assert reply["message"] == "deadline exceeded: ran past the deadline"
 
 
 async def test_a_deadline_answer_is_counted(send_chat: ChatModule) -> None:
-    from prometheus_client import REGISTRY
-
     def count() -> float:
         labels = {"type": "send", "outcome": "unavailable"}
         return REGISTRY.get_sample_value("chat_requests_total", labels) or 0.0
 
     before = count()
-    await ask(send_chat, send_frame(), deadline=NOW_MS)
+    await ask(send_chat, send_frame(), timeout_ms=100)
     assert count() == before + 1
+
+
+# ---- the errors stay distinct ----
+
+
+async def test_a_timeout_error_from_inside_a_handler_is_not_deadline_exceeded(
+    users: FakeUsers,
+) -> None:
+    class RaisingStore(FakeStore):
+        async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]:
+            raise TimeoutError("something inside timed out")
+
+    chat = make_chat(RaisingStore(), users, now=lambda: NOW)
+    # not our budget: raised on (the gateway logs it and answers its own unavailable)
+    with pytest.raises(TimeoutError):
+        await ask(chat, send_frame(), timeout_ms=10_000)
+
+
+@pytest.mark.parametrize(
+    ("cause", "message"),
+    [
+        ("deadline", "deadline exceeded"),
+        ("lost_races", "inbox busy"),
+        ("inbox_timeouts", "storage unavailable"),
+        ("cassandra", "storage unavailable"),
+        ("device_list", "device list failed"),
+    ],
+)
+async def test_each_cause_has_its_own_message(
+    store: FakeStore,
+    users: FakeUsers,
+    devices: FakeDevices,
+    inboxes: FakeInboxes,
+    cause: str,
+    message: str,
+) -> None:
+    store.rows[CONV] = {CALLER, OTHER}
+    timeout_ms = 10_000
+    if cause == "deadline":
+        inboxes.gate = asyncio.Event()
+        timeout_ms = 600
+    elif cause == "lost_races":
+        inboxes.fail_for[OTHER_PHONE] = InboxBusy("50 lost races")
+    elif cause == "inbox_timeouts":
+        inboxes.fail_for[OTHER_PHONE] = InboxTimedOut("10 timeouts")
+    elif cause == "cassandra":
+        store.fail_on = "add_message"
+    elif cause == "device_list":
+        devices.lists[OTHER] = DeviceList(DeviceSource.FAILED, failure="ConnectTimeout")
+    chat = make_chat(store, users, devices, inboxes, now=lambda: NOW)
+    reply = await ask(chat, send_frame(), timeout_ms=timeout_ms)
+    assert reply == {"type": "error", "ref": "r1", "error": "unavailable", "message": message}
 
 
 # ---- other frames, health ----

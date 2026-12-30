@@ -9,8 +9,9 @@ It never imports `chat_service.gateway`; it has no sockets and no token checks. 
 Its data is in Cassandra (keyspace `chat`, tables in chat-infra `manual/cassandra-schema.yaml`), reached
 only through the generic `CassandraManager` (`core/cassandra_manager.py`, C1 below). Other users are
 checked with auth-service's internal user check (ARCHITECTURE.md §5.4). Users' device lists come from
-`devices:<user_id>` in Redis db 2, read through the process's one generic `RedisManager` (shared with the
-gateway; docs/GATEWAY.md R8), or from auth-service's internal devices endpoint (§5).
+`devices:<user_id>` in Redis db 2, read through chat's own instance of the generic `RedisManager` (the
+gateway has another instance of the same class, so neither's failures open the other's), or from
+auth-service's internal devices endpoint (§5).
 
 Every timer and limit below is a setting (env var in brackets, default after it): see
 `src/chat_service/config.py`.
@@ -46,7 +47,7 @@ Requests are dispatched by a table (request type → handler); its keys are the 
 The gateway forwards only these types (docs/GATEWAY.md R7.5). Anything else that reaches the module
 anyway gets no answer (`[]`).
 
-Every request runs within the envelope's deadline (§6).
+Every request runs within a time budget (§6).
 
 Error codes: `invalid_request`, `unknown_user`, `not_member`, `too_large`, `bad_created_at`,
 `unavailable`.
@@ -213,24 +214,33 @@ holders, `deliver` frames) is step 7: nothing is published yet.
 6. Failures (dev mode appends the cause after `": "`, §1):
    - any member's device list failed (F2.4) → `error unavailable`, message `device list failed`; no inbox
      is written;
-   - any inbox write failed (F3.6, F3.7) → `error unavailable`, message `storage unavailable`.
+   - an inbox write failed (F3.6, F3.7): Cassandra failing (F3.7) or 10 timeouts (F3.6) →
+     `error unavailable`, message `storage unavailable`; 50 lost races (F3.6: other writers kept taking
+     the number, Cassandra is fine) → message `inbox busy`. Several failures in one send: `storage
+     unavailable` wins over `inbox busy` (the more serious one).
    The history row (and, for an inbox failure, some inboxes) may already be written: the app keeps the
    message in its outbox and resends it, which stores it again with a new `order_id`; apps drop the
    duplicates by `msg_id` (no server-side dedup, accepted).
 7. A recipient auth doesn't know (`unknown_user`, a deleted account) has no devices: never a failed send.
    A member with no devices at all gets no row (the history keeps the message for a new device).
-8. The whole send runs within the envelope's deadline (§6): when it runs out, the send stops (the
-   inbox writes and their retries are cancelled) and answers `unavailable` / `deadline exceeded`; the
-   app resends (duplicates as in 6).
+8. The whole send runs within its time budget (§6): when it runs out, the send stops (the inbox writes
+   and their retries are cancelled) and answers `unavailable` / `deadline exceeded`; the app resends
+   (duplicates as in 6).
 
 ### F2. Device lists (`chat/devices.py`, ARCHITECTURE.md §5.4)
 1. `devices:<user_id>` is read with `GETEX devices:<user_id> EX 86400` (the read renews the key's 24 h
-   expiry, like auth's write), through the `RedisManager` (generic `getex(key, *, ex)`). chat never writes
+   expiry, like auth's write), through chat's own `RedisManager` instance (generic `getex(key, *, ex)`). chat never writes
    or deletes the key (auth owns it).
 2. The value must be a JSON array of canonical lowercase UUID strings (8-4-4-4-12); `[]` = no devices.
    Missing, not JSON, not an array, or any entry that isn't such a string → a miss.
-3. A miss, the `RedisManager` open (then Redis isn't touched at all), or the Redis call failing
-   (`RedisManagerError`; the manager counts the failure, docs/GATEWAY.md R8) → ask auth-service:
+3. A miss, chat's `RedisManager` open (then Redis isn't touched at all), or the Redis call failing
+   (`RedisManagerError`; the manager counts the failure) → ask auth-service. **Chat has its own
+   instance** of the generic `RedisManager` (same class and settings, built in `main.py`): its `GETEX`
+   failures never open the gateway's manager (outage mode, docs/GATEWAY.md R8), and the gateway's
+   outage never opens chat's. It subscribes to nothing, so its probe is a plain `PING` (every 10 s, every
+   3 s while open), which closes it once Redis answers. It starts without waiting for Redis
+   (`start_without_waiting`): a Redis away at startup never blocks the pod; device lists then come from
+   auth. Then:
    `GET {AUTH_INTERNAL_URL}/internal/users/{user_id}/devices`, header
    `X-Internal-Token: INTERNAL_API_TOKEN`, timeout `AUTH_INTERNAL_TIMEOUT_SECONDS` (2). auth writes the
    Redis key itself on a `200`.
@@ -273,7 +283,8 @@ one message into one device's inbox, with its number.
    floods of 20–50 sockets on one device made ~1% of sends fail with 10 attempts shared by both):
    at most **50 lost races** (`MAX_LOST_RACES`) and at most **10 timeouts** (`MAX_TIMEOUTS`); a lost
    race doesn't use up a timeout attempt, nor the other way round. Either limit reached → the write
-   fails (`InboxAttemptsExhausted`: `50 lost races` / `10 timeouts`) → the send answers `unavailable`.
+   fails (`InboxBusy` `50 lost races` → the send answers `unavailable` / `inbox busy`; `InboxTimedOut`
+   `10 timeouts` → `unavailable` / `storage unavailable`; F1.6).
    Constants in `chat/inbox.py` (with the TTL and the pause range, `RACE_PAUSE_SECONDS`); the tests pass
    their own.
 7. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
@@ -291,7 +302,9 @@ one message into one device's inbox, with its number.
 ### F4. Observability
 1. Metrics (fixed label values only):
    - `chat_device_lists_total{source}`: `redis`, `auth`, `auth_unknown_user`, `failed`;
-   - `chat_inbox_writes_total{outcome}`: one per device and message, `ok` or `failed`;
+   - `chat_inbox_writes_total{outcome}`: one per device and message, `ok`, `failed`, or `cancelled`
+     (stopped by the request's time budget, §6; the cancellation is counted and passed on, never
+     swallowed);
    - `chat_inbox_lost_races_total`: batches not applied (another writer first);
    - `chat_inbox_timeouts_total`: batches that timed out (resent while attempts remain).
 2. Traces: auth's devices endpoint is a child span `auth.user_devices`; each inbox batch a
@@ -300,28 +313,37 @@ one message into one device's inbox, with its number.
 3. Logs: `device list request failed` with only the status code or the error type; `message stored`
    with the device count (S4.1). Never payloads or the internal password.
 
-## 6. The deadline (decided 2026-12-30)
+## 6. The time budget (decided 2026-12-30)
 
 Chat is treated as a separate service from the gateway, so it can't rely on the gateway cancelling its
 work when the gateway stops waiting (that works only inside one process). It stops by itself.
-1. The envelope carries `deadline`: when the gateway stops waiting, epoch milliseconds UTC
-   (docs/GATEWAY.md §3; forwarded + `HANDLER_TIMEOUT_SECONDS`, 10 s).
-2. Every request (any type, in `ChatModule.handle`) runs until `deadline` minus a **500 ms margin**
-   (`DEADLINE_MARGIN`): so chat's own answer reaches the gateway before the gateway gives up.
-3. When that moment passes, the handler is cancelled, with everything it is waiting for (Cassandra
-   calls, auth calls, the inbox writes and their retries: nothing is left running), and the answer is
-   `error unavailable` with message `deadline exceeded` (dev: `: ran past the deadline` appended), with
-   `ref` and `trace_id` like every chat error, counted in `chat_requests_total{outcome="unavailable"}`.
-4. No time left at arrival (deadline − margin ≤ now): the same answer at once, without any work (dev:
+1. The envelope carries `timeout_ms` (docs/GATEWAY.md §3): how long the gateway waits for the answer
+   (`HANDLER_TIMEOUT_SECONDS`, 10 s = `10000`). A duration, not a clock time: no clocks are compared
+   between the two.
+2. Chat starts its own timer when the envelope arrives. Budget = min(`timeout_ms`, **10 s**
+   (`MAX_BUDGET`, chat's own cap whatever the gateway sends)) minus a **500 ms margin**
+   (`DEADLINE_MARGIN`), so chat's own answer reaches the gateway before the gateway gives up.
+3. `timeout_ms` missing, not a JSON integer (`true` / `false`, floats and strings don't count), or ≤ 0:
+   the budget is `MAX_BUDGET` (minus the margin).
+4. Every request (any type, in `ChatModule.handle`) runs within it. When it runs out, the handler is
+   cancelled, with everything it is waiting for (Cassandra calls, auth calls, the inbox writes and their
+   retries: nothing is left running), and the answer is `error unavailable` with message
+   `deadline exceeded` (dev: `: ran past the deadline` appended), with `ref` and `trace_id` like every
+   chat error, counted in `chat_requests_total{outcome="unavailable"}`.
+5. No budget at all (`timeout_ms` ≤ the margin): the same answer at once, without any work (dev:
    `: no time left at arrival`).
-5. `deadline` missing, not a JSON integer (`true` / `false`, floats and strings don't count) or outside
-   any clock: a default of 10 s from arrival (`DEFAULT_BUDGET`, the gateway's default handler timeout),
-   minus the same margin.
-6. Partial writes before the deadline (e.g. the history row and some inboxes) stay, like after any other
-   `unavailable`: the app resends, the message is stored again with a new `order_id`, and apps drop the
-   duplicates by `msg_id`.
-7. The time comes from the module's clock (`now`, injected; the tests use a fixed one).
+6. Only chat's own budget gives `deadline exceeded`: a `TimeoutError` raised inside a handler for
+   another reason is not turned into it (it goes on up; the gateway logs it and answers `unavailable`).
+7. Partial writes before the budget ran out (e.g. the history row and some inboxes) stay, like after any
+   other `unavailable`: the app resends, the message is stored again with a new `order_id`, and apps drop
+   the duplicates by `msg_id`.
 8. Logged: `chat request deadline exceeded` with the request `type` only.
+
+## 7. Known limits
+1. **Cassandra timeouts on contended inbox writes count toward the Cassandra breaker** (C1.3): a timeout
+   on a busy inbox can't be told apart from a sick Cassandra. The breaker opens only on 3 failed calls in
+   a row pod-wide (any success in between resets the count) and closes on the next successful probe
+   (every 1 s while open), so a burst of contention costs at most a few seconds of `unavailable`.
 
 ---
 

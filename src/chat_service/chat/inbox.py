@@ -69,6 +69,14 @@ class InboxAttemptsExhausted(Exception):
     """No batch was applied: MAX_LOST_RACES lost races or MAX_TIMEOUTS timeouts were reached."""
 
 
+class InboxBusy(InboxAttemptsExhausted):
+    """MAX_LOST_RACES lost races: other writers kept taking the number (Cassandra is fine)."""
+
+
+class InboxTimedOut(InboxAttemptsExhausted):
+    """MAX_TIMEOUTS timed-out batches."""
+
+
 @dataclass(frozen=True)
 class InboxPosition:
     """Where a message was written: the device's inbox and its number there."""
@@ -103,10 +111,13 @@ class Inboxes:
 
     async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
         """Write `message` into the device's inbox at the next number.
-        Raises InboxAttemptsExhausted, or CassandraManagerError for a failure that isn't a
-        timeout (Cassandra not available, or a call that was certainly not applied)."""
+        Raises InboxBusy (lost races) / InboxTimedOut (timeouts), or CassandraManagerError for a
+        failure that isn't a timeout (Cassandra not available, or a call certainly not applied)."""
         try:
             position = await self._add(device_id, message)
+        except asyncio.CancelledError:  # the request's deadline (docs/CHAT.md §6)
+            CHAT_INBOX_WRITES.labels("cancelled").inc()
+            raise  # never swallow a cancellation
         except Exception:
             CHAT_INBOX_WRITES.labels("failed").inc()
             raise
@@ -126,14 +137,14 @@ class Inboxes:
                 CHAT_INBOX_TIMEOUTS.inc()
                 timeouts += 1
                 if timeouts >= self._max_timeouts:
-                    raise InboxAttemptsExhausted(f"{timeouts} timeouts") from e
+                    raise InboxTimedOut(f"{timeouts} timeouts") from e
                 continue  # unknown result: the very same batch again (same number and inbox)
             if _applied(rows):
                 return position
             CHAT_INBOX_LOST_RACES.inc()
             lost_races += 1
             if lost_races >= self._max_lost_races:
-                raise InboxAttemptsExhausted(f"{lost_races} lost races")
+                raise InboxBusy(f"{lost_races} lost races")
             # A random pause, so the writers racing for this inbox don't all retry at once.
             await asyncio.sleep(random.uniform(*self._race_pause))  # noqa: S311 (timing only)
             # The reply carries the current values; without them (e.g. the inbox expired

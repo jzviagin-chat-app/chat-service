@@ -185,6 +185,12 @@ class RedisManager:
                     raise RedisUnavailableAtStartup("Redis unreachable") from e
                 log.warning("waiting for redis", extra={"error": type(e).__name__})
                 await asyncio.sleep(min(1.0, remaining))
+        self.start_without_waiting()
+
+    def start_without_waiting(self) -> None:
+        """Start the pub/sub and probe loops at once, without waiting for Redis (for a user that
+        can work without it). Redis away: calls fail and open the manager as usual; the probe
+        closes it once Redis answers (a PING when nothing is subscribed)."""
         self._tasks = [
             asyncio.create_task(self._pubsub_loop()),
             asyncio.create_task(self._probe_loop()),

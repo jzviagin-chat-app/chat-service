@@ -387,9 +387,9 @@ class DeviceSocket:
         envelope: dict[str, Any] = {
             "user_id": self.claims.user_id,
             "device_id": self.claims.device_id,
-            # When the gateway stops waiting (epoch ms, UTC): chat stops by itself before it, so
+            # How long the gateway waits for the answer: chat stops by itself before that, so
             # this works also once chat is a separate service (docs/GATEWAY.md §3).
-            "deadline": int((time.time() + timeout) * 1000),
+            "timeout_ms": int(timeout * 1000),
             "frame": frame,
         }
         carrier: dict[str, str] = {}
