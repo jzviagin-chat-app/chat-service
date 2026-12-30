@@ -15,13 +15,16 @@ A batch that is not applied (another writer took the number first, a "lost race"
 current `last_seq` and `inbox_id`: the next attempt uses them, without another read. A batch that
 timed out has an unknown result; it is sent again unchanged (the same N and I): if the first one
 was applied, the repeat is not, it returns the current values and the message is written again at
-the next number: a harmless duplicate (apps drop known msg_ids). Lost races and timeouts together
-get at most MAX_ATTEMPTS attempts per device and message.
+the next number: a harmless duplicate (apps drop known msg_ids). Counted separately per device and
+message: at most MAX_LOST_RACES lost races (each followed by a random pause of 0-20 ms, so racing
+writers spread out) and at most MAX_TIMEOUTS timeouts; either limit reached = the write fails.
 
 The serial consistency (the Paxos round of the IF) is LOCAL_SERIAL, set for every call by the
 CassandraManager (docs/CHAT.md C1.2): one datacenter, so it is the same as SERIAL.
 """
 
+import asyncio
+import random
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,7 +35,9 @@ from chat_service.core.cassandra_manager import CassandraCallFailed
 from chat_service.core.metrics import CHAT_INBOX_LOST_RACES, CHAT_INBOX_TIMEOUTS, CHAT_INBOX_WRITES
 
 INBOX_TTL_SECONDS = 30 * 24 * 3600  # 30 days, the table's default_time_to_live
-MAX_ATTEMPTS = 10  # batches per device and message (lost races + timeouts), then it fails
+MAX_LOST_RACES = 50  # lost races per device and message, then it fails
+MAX_TIMEOUTS = 10  # timed-out batches per device and message, then it fails
+RACE_PAUSE_SECONDS = (0.0, 0.020)  # after a lost race: a uniformly random pause in this range
 
 _STATE = "SELECT last_seq, inbox_id FROM inbox_by_device WHERE device_id = ? LIMIT 1"
 _NEXT_NUMBER = (
@@ -61,7 +66,7 @@ class Cassandra(Protocol):
 
 
 class InboxAttemptsExhausted(Exception):
-    """MAX_ATTEMPTS batches were sent and none was applied (lost races and timeouts)."""
+    """No batch was applied: MAX_LOST_RACES lost races or MAX_TIMEOUTS timeouts were reached."""
 
 
 @dataclass(frozen=True)
@@ -86,11 +91,15 @@ class Inboxes:
         cassandra: Cassandra,
         *,
         ttl_seconds: int = INBOX_TTL_SECONDS,
-        max_attempts: int = MAX_ATTEMPTS,
+        max_lost_races: int = MAX_LOST_RACES,
+        max_timeouts: int = MAX_TIMEOUTS,
+        race_pause_seconds: tuple[float, float] = RACE_PAUSE_SECONDS,
     ) -> None:
         self._cassandra = cassandra
         self._ttl = ttl_seconds  # shorter only in tests (expiry)
-        self._max_attempts = max_attempts
+        self._max_lost_races = max_lost_races
+        self._max_timeouts = max_timeouts
+        self._race_pause = race_pause_seconds
 
     async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
         """Write `message` into the device's inbox at the next number.
@@ -107,22 +116,30 @@ class Inboxes:
     async def _add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition:
         state = await self._read_state(device_id)
         batch, position = self._batch(device_id, state, message)
-        for _ in range(self._max_attempts):
+        lost_races = timeouts = 0
+        while True:
             try:
                 rows = await self._cassandra.execute_batch(batch)
             except CassandraCallFailed as e:
                 if not e.timed_out:
                     raise  # certainly not applied, and Cassandra is failing: stop
                 CHAT_INBOX_TIMEOUTS.inc()
+                timeouts += 1
+                if timeouts >= self._max_timeouts:
+                    raise InboxAttemptsExhausted(f"{timeouts} timeouts") from e
                 continue  # unknown result: the very same batch again (same number and inbox)
             if _applied(rows):
                 return position
             CHAT_INBOX_LOST_RACES.inc()
+            lost_races += 1
+            if lost_races >= self._max_lost_races:
+                raise InboxAttemptsExhausted(f"{lost_races} lost races")
+            # A random pause, so the writers racing for this inbox don't all retry at once.
+            await asyncio.sleep(random.uniform(*self._race_pause))  # noqa: S311 (timing only)
             # The reply carries the current values; without them (e.g. the inbox expired
             # meanwhile) read them again.
             state = _current_values(rows) or await self._read_state(device_id)
             batch, position = self._batch(device_id, state, message)
-        raise InboxAttemptsExhausted(f"{self._max_attempts} attempts")
 
     def _batch(
         self, device_id: uuid.UUID, state: _State, message: NewMessage

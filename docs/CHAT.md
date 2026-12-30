@@ -255,18 +255,24 @@ one message into one device's inbox, with its number.
      `payload_ver`, `payload`, `created_at`, `order_id` (the history row's values).
    A number never exists without its message: no holes, so devices never skip.
 3. Applied → the message is at (`inbox_id`, `inbox_seq`) (returned, for step 7's `deliver`).
-4. Not applied (a lost race: another writer took the number) → the reply carries the current `last_seq`
-   and `inbox_id`: the next attempt uses them, without a read. A reply without both (e.g. the inbox
-   expired meanwhile) → read the state again (1).
+4. Not applied (a lost race: another writer took the number) → wait a uniformly random 0–20 ms
+   (`random.uniform(0, 0.020)`, so writers racing for one inbox spread out instead of colliding again),
+   then the next attempt. The reply carries the current `last_seq` and `inbox_id`: the next attempt uses
+   them, without a read. A reply without both (e.g. the inbox expired meanwhile) → read the state again
+   (1). No pause after a timeout.
 5. **Timeout = unknown result** (decided by the owner): the very same batch is sent again (same N, I and
    proposed id), no SERIAL read-back. If the first one was in fact applied, the repeat is not applied,
    returns the current values, and the message is written again at the next number: a harmless duplicate
    (apps drop it by `msg_id`), never a hole. A timeout = the driver's `WriteTimeout` / `ReadTimeout`,
    its client-side `OperationTimedOut`, or the manager's own safety-net timeout
    (`CassandraCallFailed.timed_out`, C1.2).
-6. **At most 10 attempts** (`MAX_ATTEMPTS`, lost races and timeouts together) per device and message,
-   then the write fails (`InboxAttemptsExhausted`) → the send answers `unavailable`. A constant in
-   `chat/inbox.py` (with the TTL); the tests pass their own.
+6. **Limits, counted separately** per device and message (decided by the owner 2026-12-30, after e2e
+   floods of 20–50 sockets on one device made ~1% of sends fail with 10 attempts shared by both):
+   at most **50 lost races** (`MAX_LOST_RACES`) and at most **10 timeouts** (`MAX_TIMEOUTS`); a lost
+   race doesn't use up a timeout attempt, nor the other way round. Either limit reached → the write
+   fails (`InboxAttemptsExhausted`: `50 lost races` / `10 timeouts`) → the send answers `unavailable`.
+   Constants in `chat/inbox.py` (with the TTL and the pause range, `RACE_PAUSE_SECONDS`); the tests pass
+   their own.
 7. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
    no session, or open), or a call that certainly wasn't applied (`NoHostAvailable`, `Unavailable`, an
    invalid query, …).
@@ -274,7 +280,7 @@ one message into one device's inbox, with its number.
    open it (C1.3; risk accepted by the owner). Serial consistency `LOCAL_SERIAL` (C1.2): one datacenter,
    the same as `SERIAL`.
 9. Tested under load against the local Cassandra (`tests/test_inbox_cassandra.py`, in the normal run,
-   ~12 s): 50 writers × 20 messages on one device (numbers exactly 1..1000, each message at the number its
+   ~18 s): 50 writers × 20 messages on one device (numbers exactly 1..1000, each message at the number its
    writer was told, `last_seq` = 1000, one `inbox_id`), 50 writers × 40 messages over 50 devices (the same
    per device), and a restart after expiry (a 2 s TTL; then 50 writers at once → exactly one new inbox,
    numbers 1..50). Duplicates are allowed only up to the number of timeouts.

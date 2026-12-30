@@ -17,10 +17,12 @@ from cassandra import OperationTimedOut
 from cassandra.cluster import NoHostAvailable
 from prometheus_client import REGISTRY
 
+from chat_service.chat import inbox as inbox_module
 from chat_service.chat.conversations import NewMessage
 from chat_service.chat.inbox import (
     INBOX_TTL_SECONDS,
-    MAX_ATTEMPTS,
+    MAX_LOST_RACES,
+    MAX_TIMEOUTS,
     InboxAttemptsExhausted,
     Inboxes,
     InboxPosition,
@@ -270,49 +272,105 @@ async def test_a_failed_state_read_is_raised(cassandra: CassandraManager) -> Non
         await Inboxes(Unavailable(cassandra)).add(uuid.uuid7(), message())
 
 
-# ---- the attempt cap ----
+# ---- the limits: 50 lost races (with a random pause after each), 10 timeouts ----
 
 
-async def test_at_most_10_attempts_with_timeouts(cassandra: CassandraManager) -> None:
-    wrapped = Wrapped(cassandra)
+class RecordingRandom:
+    """Stands in for the `random` module inside chat/inbox.py: records the pause ranges asked
+    for and returns no pause."""
 
-    async def time_out(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
-        raise failed(OperationTimedOut("slow"))
+    def __init__(self) -> None:
+        self.pauses: list[tuple[float, float]] = []
 
-    wrapped.hooks = [time_out] * 20
-    device = uuid.uuid7()
-    with pytest.raises(InboxAttemptsExhausted):
-        await Inboxes(wrapped).add(device, message())
-    assert wrapped.batches == MAX_ATTEMPTS == 10
-    assert await stored(cassandra, device) == []
+    def uniform(self, low: float, high: float) -> float:
+        self.pauses.append((low, high))
+        return 0.0
 
 
-async def test_at_most_10_attempts_with_lost_races(cassandra: CassandraManager) -> None:
-    device = uuid.uuid7()
-    wrapped = Wrapped(cassandra)
+@pytest.fixture
+def pauses(monkeypatch: pytest.MonkeyPatch) -> RecordingRandom:
+    recording = RecordingRandom()
+    monkeypatch.setattr(inbox_module, "random", recording)
+    return recording
 
-    async def someone_else_wins(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
+
+async def time_out(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
+    raise failed(OperationTimedOut("slow"))
+
+
+def others_win(cassandra: CassandraManager, device: uuid.UUID) -> BatchHook:
+    """A hook: another writer takes the number just before our batch (a lost race)."""
+
+    async def hook(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
         await Inboxes(cassandra).add(device, message())
         return await cassandra.execute_batch(statements)
 
-    wrapped.hooks = [someone_else_wins] * 20
-    with pytest.raises(InboxAttemptsExhausted):
-        await Inboxes(wrapped).add(device, message())
-    assert wrapped.batches == 10
-    rows = await stored(cassandra, device)
-    assert [r["inbox_seq"] for r in rows] == list(range(1, 11))  # only the others' 10
+    return hook
 
 
-async def test_the_cap_is_a_parameter(cassandra: CassandraManager) -> None:
+async def test_at_most_10_timeouts_without_pauses(
+    cassandra: CassandraManager, pauses: RecordingRandom
+) -> None:
     wrapped = Wrapped(cassandra)
+    wrapped.hooks = [time_out] * 20
+    device = uuid.uuid7()
+    with pytest.raises(InboxAttemptsExhausted, match="10 timeouts"):
+        await Inboxes(wrapped).add(device, message())
+    assert wrapped.batches == MAX_TIMEOUTS == 10
+    assert pauses.pauses == []  # only lost races pause
+    assert await stored(cassandra, device) == []
 
-    async def time_out(statements: Sequence[tuple[str, Sequence[Any]]]) -> Any:
-        raise failed(OperationTimedOut("slow"))
 
+async def test_at_most_50_lost_races_with_a_pause_after_each(
+    cassandra: CassandraManager, pauses: RecordingRandom
+) -> None:
+    device = uuid.uuid7()
+    wrapped = Wrapped(cassandra)
+    wrapped.hooks = [others_win(cassandra, device)] * 60
+    with pytest.raises(InboxAttemptsExhausted, match="50 lost races"):
+        await Inboxes(wrapped).add(device, message())
+    assert wrapped.batches == MAX_LOST_RACES == 50
+    # a uniformly random 0-20 ms pause before every next attempt (none after the last one)
+    assert pauses.pauses == [(0.0, 0.020)] * 49
+    rows = await stored(cassandra, device)
+    assert [r["inbox_seq"] for r in rows] == list(range(1, 51))  # only the others' 50
+
+
+async def test_lost_races_and_timeouts_are_counted_separately(
+    cassandra: CassandraManager, pauses: RecordingRandom
+) -> None:
+    device = uuid.uuid7()
+    wrapped = Wrapped(cassandra)
+    # 9 timeouts and 49 lost races, interleaved: neither limit is reached, then it is applied.
+    wrapped.hooks = [time_out, others_win(cassandra, device)] * 9 + [
+        others_win(cassandra, device)
+    ] * 40
+    mine = message()
+    position = await Inboxes(wrapped).add(device, mine)
+    assert wrapped.batches == 9 + 49 + 1
+    assert len(pauses.pauses) == 49
+    assert position.inbox_seq == 50
+    rows = await stored(cassandra, device)
+    assert [r["inbox_seq"] for r in rows] == list(range(1, 51))
+    assert rows[-1]["msg_id"] == mine.msg_id
+
+
+async def test_the_limits_and_the_pause_are_parameters(cassandra: CassandraManager) -> None:
+    wrapped = Wrapped(cassandra)
     wrapped.hooks = [time_out] * 5
     with pytest.raises(InboxAttemptsExhausted):
-        await Inboxes(wrapped, max_attempts=3).add(uuid.uuid7(), message())
+        await Inboxes(wrapped, max_timeouts=3).add(uuid.uuid7(), message())
     assert wrapped.batches == 3
+
+    device = uuid.uuid7()
+    wrapped = Wrapped(cassandra)
+    wrapped.hooks = [others_win(cassandra, device)] * 5
+    started = time.monotonic()
+    with pytest.raises(InboxAttemptsExhausted):
+        inboxes = Inboxes(wrapped, max_lost_races=3, race_pause_seconds=(0.05, 0.05))
+        await inboxes.add(device, message())
+    assert wrapped.batches == 3
+    assert time.monotonic() - started >= 0.1  # two pauses of 50 ms
 
 
 async def test_writes_are_counted(cassandra: CassandraManager) -> None:
@@ -323,10 +381,9 @@ async def test_writes_are_counted(cassandra: CassandraManager) -> None:
 
 # ---- heavy load ----
 #
-# The writers use a high attempt cap (UNCAPPED): with 50 writers on one device a single write
-# often loses more than 10 races in a row, and these tests check the numbering, not the cap (the
-# cap has its own tests above). A timed-out batch that was in fact applied writes the message a
-# second time at the next number: allowed, and counted against the timeouts.
+# The writers use a high lost-race limit (UNCAPPED): these tests check the numbering, not the
+# limits (they have their own tests above). A timed-out batch that was in fact applied writes the
+# message a second time at the next number: allowed, and counted against the timeouts.
 
 UNCAPPED = 100_000
 WRITERS = 50
@@ -402,7 +459,7 @@ async def test_heavy_load_on_one_device(load_cassandra: CassandraManager) -> Non
     timeouts_before = counter("chat_inbox_timeouts_total")
     started = time.monotonic()
     told, sent = await run_writers(
-        Inboxes(load_cassandra, max_attempts=UNCAPPED), lambda: device, messages_each=20
+        Inboxes(load_cassandra, max_lost_races=UNCAPPED), lambda: device, messages_each=20
     )
     seconds = time.monotonic() - started
     duplicates = await check_inbox(load_cassandra, device, told, sent)
@@ -417,7 +474,7 @@ async def test_heavy_load_on_many_devices(load_cassandra: CassandraManager) -> N
     devices = [uuid.uuid7() for _ in range(50)]
     timeouts_before = counter("chat_inbox_timeouts_total")
     told, sent = await run_writers(
-        Inboxes(load_cassandra, max_attempts=UNCAPPED),
+        Inboxes(load_cassandra, max_lost_races=UNCAPPED),
         lambda: random.choice(devices),  # noqa: S311 (test data)
         messages_each=40,
     )
@@ -441,7 +498,7 @@ async def test_a_restart_after_expiry_starts_exactly_one_new_inbox(
 
     await eventually(expired, wait=15)  # last_seq, inbox_id and the rows: all gone together
     told, sent = await run_writers(
-        Inboxes(load_cassandra, max_attempts=UNCAPPED), lambda: device, messages_each=1
+        Inboxes(load_cassandra, max_lost_races=UNCAPPED), lambda: device, messages_each=1
     )
     duplicates = await check_inbox(load_cassandra, device, told, sent)
     new_inboxes = {position.inbox_id for _, position, _ in told}
