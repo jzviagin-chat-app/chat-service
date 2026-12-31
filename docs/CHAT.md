@@ -211,6 +211,9 @@ history and in the inbox of every other device, §5; ARCHITECTURE.md §5.6). Del
    in the next) is stored again with a new `order_id`; two resends racing each other may both be stored.
    Apps still drop a known `msg_id` in a conversation (PLAN.md §4.2).
 5. The lookup is one more Cassandra read per send, in the same partition the `INSERT` writes.
+6. A resend whose payload differs from the first (only a broken app) keeps the first payload in
+   `message_history`, while the inbox rows are overwritten with the resend's values. Accepted, not
+   checked.
 
 ## 5. Fan-out (phase 9 step 6)
 
@@ -294,7 +297,9 @@ deletes acked ones; until then they expire).
    the manager's own safety-net timeout, `CassandraCallFailed.timed_out`, C1.2) → the same `INSERT`
    again, at most **10 timeouts** per device and message (`MAX_TIMEOUTS` in `chat/inbox.py`; the tests
    pass their own), all inside the request's time budget (§6). The 10th → the write fails
-   (`InboxTimedOut`, `10 timeouts` → `unavailable` / `storage unavailable`, F1.6).
+   (`InboxTimedOut`, `10 timeouts` → `unavailable` / `storage unavailable`, F1.6). Each timeout also
+   counts toward the `CassandraManager` breaker (3 failed calls in a row open it, C1.3), so in practice
+   the retries usually stop after about 3 with `storage unavailable`; 10 is the upper bound.
 4. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
    no session, or open), or a call that certainly failed (`NoHostAvailable`, `Unavailable`, an invalid
    query, …).
@@ -356,6 +361,11 @@ work when the gateway stops waiting (that works only inside one process). It sto
    two racing resends, store the message twice; apps drop the copy by `msg_id`.
 3. **Nothing tells a device it missed messages yet:** the inbox has no numbers. Step 7's sync reads the
    whole (unacked) inbox; `device_sync` tells a device whose inbox may have expired.
+4. **Multi-node Cassandra is untested** (one node, replication 1). With replication > 1 the inbox,
+   history and membership calls need `LOCAL_QUORUM` (the manager's consistency already, C1.2; with one
+   node it is the same as `ONE`), and `gc_grace_seconds` 3 h on `device_inbox` then requires repairs
+   more often than every 3 h; otherwise deleted inbox rows can come back (harmless for apps, which drop
+   known keys).
 
 ---
 
