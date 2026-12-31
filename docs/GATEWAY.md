@@ -229,8 +229,8 @@ accepted, unless the local list knows the device.
 
 ### R8. Redis outage mode (decided 2026-12-16; refactored and marker rule changed 2026-12-18)
 Every gateway Redis call goes through its `RedisManager` (`core/redis_manager.py`; the chat module has
-its own instance of the same class, docs/CHAT.md F2.3, so chat's failures never start outage mode):
-generic infrastructure that
+its own instance of the same class, docs/CHAT.md F2.3, so chat's failures never start outage mode;
+each instance's log lines carry its `name` as `manager`: `gateway` or `chat`): generic infrastructure that
 owns the client, an open/closed state ("is Redis reachable"), the pub/sub connection and a probe, and
 knows nothing about devices or keys. The gateway (`gateway/hub.py`) decides **outage mode starts when
 the manager opens** (and only then).

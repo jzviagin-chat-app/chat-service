@@ -10,6 +10,7 @@ request's `trace_id`; with `debug` (ENVIRONMENT=dev) its message also says the e
 
 import asyncio
 import base64
+import dataclasses
 import logging
 import re
 import uuid
@@ -18,9 +19,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TypeGuard
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import NewMessage
+from chat_service.chat.conversations import NewMessage, StoredMessage
 from chat_service.chat.devices import DeviceList
-from chat_service.chat.inbox import InboxBusy, InboxPosition, InboxTimedOut
+from chat_service.chat.inbox import InboxTimedOut
 from chat_service.chat.users import UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManagerError
 from chat_service.core.metrics import CHAT_REQUESTS
@@ -65,7 +66,7 @@ class Store(Protocol):
         self, conv_id: uuid.UUID, users: Collection[uuid.UUID], now: datetime
     ) -> None: ...
 
-    async def add_message(self, message: NewMessage) -> None: ...
+    async def add_message(self, message: NewMessage) -> StoredMessage: ...
 
 
 class Users(Protocol):
@@ -83,7 +84,7 @@ class Devices(Protocol):
 class InboxWriter(Protocol):
     """chat/inbox.py's Inboxes (the tests pass a fake)."""
 
-    async def add(self, device_id: uuid.UUID, message: NewMessage) -> InboxPosition: ...
+    async def add(self, device_id: uuid.UUID, message: NewMessage) -> None: ...
 
 
 def utc_now() -> datetime:
@@ -234,23 +235,31 @@ class ChatModule:
             members = await self._store.members(conv_id)
             if caller not in members:
                 return _error(frame, "not_member", "not a member of this conversation")
-            await self._store.add_message(message)
+            stored = await self._store.add_message(message)
         except CassandraManagerError as e:
             return self._unavailable(frame, STORAGE_UNAVAILABLE, _storage_cause(e))
+        # A resend found in this month's history keeps its first order_id (docs/CHAT.md S5); the
+        # inboxes are written again with it (the same rows), in case the first try didn't finish.
+        # dataclasses.replace = a copy with one field changed (like {...message, order_id} in JS).
+        message = dataclasses.replace(message, order_id=stored.order_id)
 
-        # Fan-out (docs/CHAT.md F1): an inbox row for every device of every member.
+        # Fan-out (docs/CHAT.md F1): an inbox row for every device of every member, except the
+        # sending device (it has the message: the result proves it).
         devices = await self._devices_of(members)
         if isinstance(devices, str):
             return self._unavailable(frame, DEVICE_LIST_FAILED, devices)
-        devices.add(sender_device)  # the list may not have caught up with a fresh sign-in
+        devices.discard(sender_device)
         failure = await self._write_inboxes(devices, message)
         if failure is not None:
-            return self._unavailable(frame, *failure)
+            return self._unavailable(frame, STORAGE_UNAVAILABLE, failure)
 
-        ids = {"conv_id": str(conv_id), "msg_id": str(msg_id), "order_id": str(order_id)}
+        ids = {"conv_id": str(conv_id), "msg_id": str(msg_id), "order_id": str(message.order_id)}
         # Never the payload or created_at.
-        log.info("message stored", extra={**ids, "devices": len(devices)})
-        return _result(frame, msg_id=str(msg_id), order_id=str(order_id))
+        log.info(
+            "message stored",
+            extra={**ids, "devices": len(devices), "duplicate": stored.duplicate},
+        )
+        return _result(frame, msg_id=str(msg_id), order_id=str(message.order_id))
 
     async def _devices_of(self, members: Collection[uuid.UUID]) -> set[uuid.UUID] | str:
         """Every device of every member (one set: no device twice), or why a list couldn't be
@@ -265,32 +274,23 @@ class ChatModule:
 
     async def _write_inboxes(
         self, devices: Collection[uuid.UUID], message: NewMessage
-    ) -> tuple[str, str] | None:
+    ) -> str | None:
         """Write the message into every device's inbox, all at the same time, and wait for all of
         them (also when one fails: none is left running after the answer). None when every one
-        was written, else (the fixed message, the cause for dev messages): `inbox busy` when the
-        only failures are lost-race limits, else `storage unavailable` (the more serious one wins:
-        Cassandra failing or timing out)."""
+        was written, else the first failure's cause (for dev messages)."""
         outcomes = await asyncio.gather(
             *(self._inboxes.add(device, message) for device in devices),
             return_exceptions=True,  # each failure comes back as a value instead of raising
         )
-        storage: str | None = None  # the first Cassandra failure's cause
-        busy: str | None = None  # the first lost-race limit's cause
+        failure: str | None = None
         for outcome in outcomes:
             if isinstance(outcome, CassandraManagerError):
-                storage = storage or _storage_cause(outcome)
+                failure = failure or _storage_cause(outcome)
             elif isinstance(outcome, InboxTimedOut):
-                storage = storage or f"inbox: {outcome}"
-            elif isinstance(outcome, InboxBusy):
-                busy = busy or f"inbox: {outcome}"
+                failure = failure or f"inbox: {outcome}"
             elif isinstance(outcome, BaseException):
                 raise outcome  # a bug, not Cassandra: the gateway logs it and answers unavailable
-        if storage is not None:
-            return STORAGE_UNAVAILABLE, storage
-        if busy is not None:
-            return INBOX_BUSY, busy
-        return None
+        return failure
 
 
 # ---- send's validation (docs/CHAT.md S2) ----
@@ -372,7 +372,6 @@ STORAGE_UNAVAILABLE = "storage unavailable"
 USER_CHECK_FAILED = "user check failed"
 DEVICE_LIST_FAILED = "device list failed"
 DEADLINE_EXCEEDED = "deadline exceeded"
-INBOX_BUSY = "inbox busy"
 
 
 def _budget(envelope: dict[str, Any]) -> timedelta:

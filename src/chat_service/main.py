@@ -65,11 +65,13 @@ def make_cassandra_manager(settings: Settings, tracer: Tracer) -> CassandraManag
     )
 
 
-def make_redis_manager(settings: Settings) -> RedisManager:
+def make_redis_manager(settings: Settings, name: str) -> RedisManager:
     """A RedisManager on SHARED_REDIS_URL, with the gateway's timers. Two per process: the
-    gateway's and the chat module's (device lists), so one's failures never open the other's."""
+    gateway's and the chat module's (device lists), so one's failures never open the other's.
+    `name` labels its log lines."""
     return RedisManager(
         settings.shared_redis_url,
+        name=name,
         call_timeout_seconds=settings.redis_timeout_seconds,
         failure_threshold=settings.breaker_failure_threshold,
         startup_timeout_seconds=settings.redis_startup_timeout_seconds,
@@ -87,8 +89,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if provider is not None:
         tracing.instrument_redis(provider)  # before the Redis client is created
     tracer = tracing.get_tracer(provider)
-    redis = make_redis_manager(settings)  # the gateway's
-    chat_redis = make_redis_manager(settings)  # the chat module's own (device lists)
+    redis = make_redis_manager(settings, "gateway")
+    chat_redis = make_redis_manager(settings, "chat")  # the chat module's own (device lists)
     # The chat module: Cassandra connects in the background (the pod never waits for it).
     cassandra = make_cassandra_manager(settings, tracer)
     auth_http = httpx.AsyncClient(

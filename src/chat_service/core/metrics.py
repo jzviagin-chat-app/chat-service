@@ -125,15 +125,11 @@ CHAT_DEVICE_LISTS = Counter(
 CHAT_INBOX_WRITES = Counter(
     "chat_inbox_writes_total",
     "Inbox rows written for fan-out (one per device and message), by outcome (ok, failed, "
-    "cancelled: stopped by the request's deadline)",
+    "cancelled: stopped by the request's time budget)",
     ["outcome"],
-)
-CHAT_INBOX_LOST_RACES = Counter(
-    "chat_inbox_lost_races_total",
-    "Inbox batches not applied because another writer took the number first (then retried)",
 )
 CHAT_INBOX_TIMEOUTS = Counter(
     "chat_inbox_timeouts_total",
-    "Inbox batches that timed out (result unknown; retried with the same number while attempts "
+    "Inbox inserts that timed out (result unknown; the same insert is sent again while attempts "
     "remain)",
 )

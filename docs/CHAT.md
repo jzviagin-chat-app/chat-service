@@ -140,7 +140,7 @@ Request `{"type":"create_conversation","ref":…,"user_id":"<the other user>"}` 
 
 Request `{"type":"send","ref":…,"conv_id":…,"msg_id":…,"created_at":…,"payload_ver":…,"payload":…}` →
 `{"type":"result","ref":…,"msg_id":"<the request's msg_id>","order_id":"<uuid>"}` = ✓ (stored in the
-history and in every device's inbox, §5; ARCHITECTURE.md §5.6). Delivery comes in step 7.
+history and in the inbox of every other device, §5; ARCHITECTURE.md §5.6). Delivery comes in step 7.
 
 ### S1. The order id
 1. `order_id` = a new UUIDv7 (`uuid.uuid7()`, server time), made once, when the handler starts (before
@@ -178,54 +178,71 @@ history and in every device's inbox, §5; ARCHITECTURE.md §5.6). Delivery comes
    envelope's `user_id`) is not one of them, or there is no such conversation → `error not_member`
    (`not a member of this conversation`). The other member's status is not checked (a blocked or
    deleted recipient is not an error).
-3. One plain `INSERT` into `message_history`: `conv_id`, `month_bucket` (S1.2), `order_id`, `msg_id`,
-   `sender_user_id` = the envelope's `user_id`, `sender_device_id` = the envelope's `device_id`,
-   `payload_ver`, `payload` (the decoded bytes), `created_at` (the app's time, as a timestamp).
-   No dedup: a resend is stored again with a new `order_id` (the apps drop known `msg_id`s).
-4. Fan-out (§5): an inbox row for every device of every member. Then answer the `result`.
+3. The history row, unless it is a resend (S5): one plain `INSERT` into `message_history`: `conv_id`,
+   `month_bucket` (S1.2), `order_id`, `msg_id`, `sender_user_id` = the envelope's `user_id`,
+   `sender_device_id` = the envelope's `device_id`, `payload_ver`, `payload` (the decoded bytes),
+   `created_at` (the app's time, as a timestamp).
+4. Fan-out (§5): an inbox row for every device of every member except the sending device. Then answer
+   the `result` with the message's `order_id` (for a resend found by S5: the stored one).
 5. Any Cassandra error or timeout in 2 or 3 → `error unavailable`, `storage unavailable` (dev: the cause
    appended, §1); one attempt, no retry (the app keeps the message in its outbox and resends). Nothing
    of §5 runs then.
 
 ### S4. Privacy and observability
 1. Logged per stored message (after the fan-out): `message stored` with `conv_id`, `msg_id`,
-   `order_id` and `devices` (the number of inboxes written). Never the payload or `created_at`.
+   `order_id`, `devices` (the number of inboxes written) and `duplicate` (`true` for a resend found by
+   S5). Never the payload or `created_at`.
 2. Metrics: `chat_requests_total{type="send"}` (R4.2); traces as R4.3.
 3. Frame size: the gateway's limit after `auth` is 520 KiB (docs/GATEWAY.md R6.2): the largest payload
    (512 KiB of base64 text) + 8 KiB for the other fields (~250 bytes in a send frame).
 
+### S5. Resends in the same month (decided 2026-12-31; replaces "no server-side dedup" for this case)
+1. Before the history `INSERT`, chat looks the `msg_id` up in this conversation's partition for the
+   month of the `order_id` it just made (S1.2): `SELECT order_id, sender_user_id FROM message_history
+   WHERE conv_id = ? AND month_bucket = ? AND msg_id = ?`, answered by the SAI index on
+   `message_history (msg_id)` inside that one partition.
+2. Only a row with the same `sender_user_id` counts (another member's message with the same `msg_id` is
+   not a resend). `sender_user_id` can't be in the `WHERE` (Cassandra would need `ALLOW FILTERING`), so
+   it is checked in code.
+3. Found → nothing is written to the history; the send goes on with the stored `order_id` (the oldest,
+   if there are several), the fan-out writes the inboxes again with it (the same rows: F3; this finishes
+   a fan-out the first try didn't complete), and the `result` carries it. Not found → the `INSERT`.
+4. Accepted limits: a resend in another month (the first try in the last moments of a month, the resend
+   in the next) is stored again with a new `order_id`; two resends racing each other may both be stored.
+   Apps still drop a known `msg_id` in a conversation (PLAN.md §4.2).
+5. The lookup is one more Cassandra read per send, in the same partition the `INSERT` writes.
+
 ## 5. Fan-out (phase 9 step 6)
 
 After the history row (S3.3), `send` writes the message into the inbox of every device of every member of
-the conversation, the sending device included (its app drops its own copy by `msg_id`). ✓ (`result`) only
-after every inbox is written (PLAN.md §4.3, §5.1; ARCHITECTURE.md §5.4, §5.6). Delivery (publishing to the
-holders, `deliver` frames) is step 7: nothing is published yet.
+the conversation **except the sending device**: the `result` proves that device has the message (it sent
+it); the sender's other devices do get a row. ✓ (`result`) only after every inbox is written (PLAN.md
+§4.3; ARCHITECTURE.md §5.4, §5.6). Delivery (publishing to the holders, `deliver` frames), acks, receipts
+and sync are step 7: nothing is published yet.
 
 ### F1. Flow
-1. Validation, membership check and the history row as before (S2, S3.1–S3.3), in that order.
+1. Validation, membership check and the history row as before (S2, S3.1–S3.3, S5), in that order.
 2. The device list of every member (F2), all members at the same time (`asyncio.gather`). A chat with
    yourself has one member: one list.
-3. The devices = the union of the lists, plus the sending device (the envelope's `device_id`) even when
-   its own list lacks it (auth's cache may not have caught up with a fresh sign-in). A device in two lists
-   is written once.
+3. The devices = the union of the lists, minus the sending device (the envelope's `device_id`). A device
+   in two lists is written once. A chat with yourself → only your other devices. No device left (e.g.
+   the lists hold only the sending device) → no inbox write, still the `result`.
 4. An inbox row for every device (F3), all devices at the same time (`asyncio.gather`), and wait for all
    of them, also when one fails (none is left running after the answer).
 5. Every inbox written → the `result`.
 6. Failures (dev mode appends the cause after `": "`, §1):
    - any member's device list failed (F2.4) → `error unavailable`, message `device list failed`; no inbox
      is written;
-   - an inbox write failed (F3.6, F3.7): Cassandra failing (F3.7) or 10 timeouts (F3.6) →
-     `error unavailable`, message `storage unavailable`; 50 lost races (F3.6: other writers kept taking
-     the number, Cassandra is fine) → message `inbox busy`. Several failures in one send: `storage
-     unavailable` wins over `inbox busy` (the more serious one).
+   - an inbox write failed (F3.3, F3.4): Cassandra failing or 10 timeouts → `error unavailable`, message
+     `storage unavailable`.
    The history row (and, for an inbox failure, some inboxes) may already be written: the app keeps the
-   message in its outbox and resends it, which stores it again with a new `order_id`; apps drop the
-   duplicates by `msg_id` (no server-side dedup, accepted).
+   message in its outbox and resends it; in the same month the resend finds the history row (S5) and
+   writes the inboxes again (the same rows).
 7. A recipient auth doesn't know (`unknown_user`, a deleted account) has no devices: never a failed send.
    A member with no devices at all gets no row (the history keeps the message for a new device).
 8. The whole send runs within its time budget (§6): when it runs out, the send stops (the inbox writes
    and their retries are cancelled) and answers `unavailable` / `deadline exceeded`; the app resends
-   (duplicates as in 6).
+   (as in 6).
 
 ### F2. Device lists (`chat/devices.py`, ARCHITECTURE.md §5.4)
 1. `devices:<user_id>` is read with `GETEX devices:<user_id> EX 86400` (the read renews the key's 24 h
@@ -252,52 +269,43 @@ holders, `deliver` frames) is step 7: nothing is published yet.
    exception: the send answers `unavailable` / `device list failed` (F1.6). No retry: the app retries.
 5. No copy is kept in memory (PLAN.md open issue: a fallback list in memory, not built).
 
-### F3. The inbox write (`chat/inbox.py`, PLAN.md §5.1)
-The only code that writes `inbox_by_device` ("one entry point per kind of change"): one function writes
-one message into one device's inbox, with its number.
-1. Read the inbox's state: `SELECT last_seq, inbox_id FROM inbox_by_device WHERE device_id = ? LIMIT 1`
-   (a plain read; no row or `last_seq` null = no inbox).
-2. One conditional batch on the device's partition, every statement `USING TTL 2592000` (30 days, the
-   table's default, spelled out so `last_seq` / `inbox_id` expire in the same second as the newest row):
-   - an inbox (`last_seq` = N, `inbox_id` = I): `UPDATE inbox_by_device USING TTL ? SET last_seq = N+1,
-     inbox_id = I WHERE device_id = ? IF last_seq = N AND inbox_id = I` + `INSERT` of row N+1;
-   - no inbox: `UPDATE … SET last_seq = 1, inbox_id = <a new random UUIDv4> WHERE device_id = ?
-     IF last_seq = null` + `INSERT` of row 1. Racing writers: one wins, the losers' ids never exist and
-     they continue in the winner's inbox. Every new proposal gets a fresh id.
-   - The row: `device_id`, `inbox_seq`, `msg_id`, `conv_id`, `sender_user_id`, `sender_device_id`,
-     `payload_ver`, `payload`, `created_at`, `order_id` (the history row's values).
-   A number never exists without its message: no holes, so devices never skip.
-3. Applied → the message is at (`inbox_id`, `inbox_seq`) (returned, for step 7's `deliver`).
-4. Not applied (a lost race: another writer took the number) → wait a uniformly random 0–20 ms
-   (`random.uniform(0, 0.020)`, so writers racing for one inbox spread out instead of colliding again),
-   then the next attempt. The reply carries the current `last_seq` and `inbox_id`: the next attempt uses
-   them, without a read. A reply without both (e.g. the inbox expired meanwhile) → read the state again
-   (1). No pause after a timeout.
-5. **Timeout = unknown result** (decided by the owner): the very same batch is sent again (same N, I and
-   proposed id), no SERIAL read-back. If the first one was in fact applied, the repeat is not applied,
-   returns the current values, and the message is written again at the next number: a harmless duplicate
-   (apps drop it by `msg_id`), never a hole. A timeout = the driver's `WriteTimeout` / `ReadTimeout`,
-   its client-side `OperationTimedOut`, or the manager's own safety-net timeout
-   (`CassandraCallFailed.timed_out`, C1.2).
-6. **Limits, counted separately** per device and message (decided by the owner 2026-12-30, after e2e
-   floods of 20–50 sockets on one device made ~1% of sends fail with 10 attempts shared by both):
-   at most **50 lost races** (`MAX_LOST_RACES`) and at most **10 timeouts** (`MAX_TIMEOUTS`); a lost
-   race doesn't use up a timeout attempt, nor the other way round. Either limit reached → the write
-   fails (`InboxBusy` `50 lost races` → the send answers `unavailable` / `inbox busy`; `InboxTimedOut`
-   `10 timeouts` → `unavailable` / `storage unavailable`; F1.6).
-   Constants in `chat/inbox.py` (with the TTL and the pause range, `RACE_PAUSE_SECONDS`); the tests pass
-   their own.
-7. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
-   no session, or open), or a call that certainly wasn't applied (`NoHostAvailable`, `Unavailable`, an
-   invalid query, …).
-8. Every call goes through the `CassandraManager`, so a timeout counts as a failed call there: 3 in a row
-   open it (C1.3; risk accepted by the owner). Serial consistency `LOCAL_SERIAL` (C1.2): one datacenter,
-   the same as `SERIAL`.
-9. Tested under load against the local Cassandra (`tests/test_inbox_cassandra.py`, in the normal run,
-   ~18 s): 50 writers × 20 messages on one device (numbers exactly 1..1000, each message at the number its
-   writer was told, `last_seq` = 1000, one `inbox_id`), 50 writers × 40 messages over 50 devices (the same
-   per device), and a restart after expiry (a 2 s TTL; then 50 writers at once → exactly one new inbox,
-   numbers 1..50). Duplicates are allowed only up to the number of timeouts.
+### F3. The inbox write (`chat/inbox.py`, table `device_inbox`)
+The only code that writes `device_inbox` ("one entry point per kind of change"): one function writes one
+message into one device's inbox. The inbox holds only the entries the device hasn't acked yet (step 7
+deletes acked ones; until then they expire).
+1. **The table** (decided 2026-12-31; production schema in chat-infra `manual/cassandra-schema.yaml`,
+   a copy in `tests/cql/schema.cql`): `device_inbox`, `PRIMARY KEY ((device_id), conv_id,
+   sender_user_id, msg_id, kind)`, plus `order_id`, `sender_device_id`, `payload_ver`, `payload`,
+   `created_at`; `default_time_to_live` 30 days, `gc_grace_seconds` 3 h, `LeveledCompactionStrategy`.
+   - `kind` is `'message'` (the only one written now) or later `'receipt'`: it is in the key because a
+     linked device can hold both a message X and the ✓✓ receipt for X.
+   - Why LeveledCompaction: acked entries will be deleted, and a sync reads through the partition's
+     tombstones. A local test (insert, then delete ~1 s later) showed TimeWindowCompaction keeping every
+     delete tombstone for the whole 30-day TTL, while LCS purged them within about `gc_grace_seconds`.
+2. **One plain `INSERT`** per device: `device_id`, `conv_id`, `sender_user_id`, `msg_id`,
+   `kind = 'message'`, `order_id`, `sender_device_id`, `payload_ver`, `payload`, `created_at` (the
+   history row's values; the table's TTL). No numbers and no conditional writes: writers never wait for
+   each other. Why (decided by the owner 2026-12-31): the previous design took a gap-free number per
+   device with a conditional batch (LWT); under a flood (50 senders → one phone, +50 ms per Cassandra
+   call) 12% of sends failed after 50 lost races: the conditional write serializes the writers and isn't
+   fair to them.
+3. **Idempotent**: the same message written again is the same key, so the same row. A **timeout**
+   (unknown result: the driver's `WriteTimeout` / `ReadTimeout`, its client-side `OperationTimedOut`, or
+   the manager's own safety-net timeout, `CassandraCallFailed.timed_out`, C1.2) → the same `INSERT`
+   again, at most **10 timeouts** per device and message (`MAX_TIMEOUTS` in `chat/inbox.py`; the tests
+   pass their own), all inside the request's time budget (§6). The 10th → the write fails
+   (`InboxTimedOut`, `10 timeouts` → `unavailable` / `storage unavailable`, F1.6).
+4. Any other failure stops at once and fails the write: the manager not available (`CassandraUnavailable`:
+   no session, or open), or a call that certainly failed (`NoHostAvailable`, `Unavailable`, an invalid
+   query, …).
+5. Every call goes through the `CassandraManager`, so a timeout counts as a failed call there: 3 in a row
+   open it (C1.3; §7).
+6. Tested under load against the local Cassandra (`tests/test_inbox_cassandra.py`, in the normal run):
+   50 writers × 20 messages into one device at the same time → every write succeeds, and the device has
+   exactly one row per `msg_id` (1000).
+7. **`device_sync`** (`device_id` → `synced_at`, TTL 30 days): created with the table, not used yet. In
+   step 7 every sync refreshes it; a missing marker = the device's inbox may have expired (resync from
+   history).
 
 ### F4. Observability
 1. Metrics (fixed label values only):
@@ -305,13 +313,13 @@ one message into one device's inbox, with its number.
    - `chat_inbox_writes_total{outcome}`: one per device and message, `ok`, `failed`, or `cancelled`
      (stopped by the request's time budget, §6; the cancellation is counted and passed on, never
      swallowed);
-   - `chat_inbox_lost_races_total`: batches not applied (another writer first);
-   - `chat_inbox_timeouts_total`: batches that timed out (resent while attempts remain).
-2. Traces: auth's devices endpoint is a child span `auth.user_devices`; each inbox batch a
-   `cassandra.batch` span, each state read a `cassandra.execute` span; the Redis `GETEX` is traced by the
-   Redis instrumentation.
+   - `chat_inbox_timeouts_total`: inserts that timed out (sent again while attempts remain).
+2. Traces: auth's devices endpoint is a child span `auth.user_devices`; each inbox insert a
+   `cassandra.execute` span; the Redis `GETEX` is traced by the Redis instrumentation.
 3. Logs: `device list request failed` with only the status code or the error type; `message stored`
-   with the device count (S4.1). Never payloads or the internal password.
+   with the device count and `duplicate` (S4.1). Never payloads or the internal password. Each
+   `RedisManager` log line carries `manager` (`gateway` or `chat`), so the two instances can be told
+   apart.
 
 ## 6. The time budget (decided 2026-12-30)
 
@@ -335,15 +343,19 @@ work when the gateway stops waiting (that works only inside one process). It sto
 6. Only chat's own budget gives `deadline exceeded`: a `TimeoutError` raised inside a handler for
    another reason is not turned into it (it goes on up; the gateway logs it and answers `unavailable`).
 7. Partial writes before the budget ran out (e.g. the history row and some inboxes) stay, like after any
-   other `unavailable`: the app resends, the message is stored again with a new `order_id`, and apps drop
-   the duplicates by `msg_id`.
+   other `unavailable`: the app resends; in the same month the resend finds the history row (S5) and
+   writes the inboxes again (the same rows).
 8. Logged: `chat request deadline exceeded` with the request `type` only.
 
 ## 7. Known limits
-1. **Cassandra timeouts on contended inbox writes count toward the Cassandra breaker** (C1.3): a timeout
-   on a busy inbox can't be told apart from a sick Cassandra. The breaker opens only on 3 failed calls in
+1. **Cassandra timeouts on inbox writes count toward the Cassandra breaker** (C1.3): a timeout on a
+   busy device's partition can't be told apart from a sick Cassandra. The breaker opens only on 3 failed calls in
    a row pod-wide (any success in between resets the count) and closes on the next successful probe
-   (every 1 s while open), so a burst of contention costs at most a few seconds of `unavailable`.
+   (every 1 s while open), so a burst of timeouts costs at most a few seconds of `unavailable`.
+2. **Resend dedup only within a month and without races** (S5.4): a resend across a month boundary, or
+   two racing resends, store the message twice; apps drop the copy by `msg_id`.
+3. **Nothing tells a device it missed messages yet:** the inbox has no numbers. Step 7's sync reads the
+   whole (unacked) inbox; `device_sync` tells a device whose inbox may have expired.
 
 ---
 

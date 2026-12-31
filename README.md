@@ -49,7 +49,7 @@ src/chat_service/
     conversations.py Cassandra rows: conversations, conversation_members, user_conversations,
                      message_history
     devices.py       users' device lists for fan-out (devices:<user_id> in Redis, else auth-service)
-    inbox.py         device inboxes: the one writer of inbox_by_device (numbering, retries)
+    inbox.py         device inboxes: the one writer of device_inbox (plain inserts, timeout retries)
     users.py         auth-service's internal API: the user check and a user's devices
 tests/             pytest; conftest.py holds the shared fixtures (real uvicorn + Redis, fake
                    auth-service, Cassandra fixtures); cql/schema.cql = the chat tables we use

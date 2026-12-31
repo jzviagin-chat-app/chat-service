@@ -12,7 +12,13 @@ from httpx2 import AsyncClient
 from redis.asyncio import Redis
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import ConversationStore, month_bucket, uuid7_month_bucket
+from chat_service.chat.conversations import (
+    ConversationStore,
+    NewMessage,
+    StoredMessage,
+    month_bucket,
+    uuid7_month_bucket,
+)
 from chat_service.chat.devices import DeviceList, DeviceSource
 from chat_service.chat.inbox import Inboxes
 from chat_service.chat.module import ChatModule
@@ -150,7 +156,7 @@ async def test_a_message_is_stored_in_the_history(cassandra: CassandraManager) -
     device = uuid.uuid7()
     devices = KnownDevices()
     a_tablet, b_phone = uuid.uuid7(), uuid.uuid7()
-    devices.lists = {a: (a_tablet,), b: (b_phone,)}  # the sending device isn't listed yet
+    devices.lists = {a: (device, a_tablet), b: (b_phone,)}
     # created_at is checked against `now`
     chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
     conv_id = uuid.UUID(await create(chat, a, b))
@@ -193,24 +199,189 @@ async def test_a_message_is_stored_in_the_history(cassandra: CassandraManager) -
             "created_at": created_at,
         }
     ]
-    # Fan-out: an inbox row for every device, the sending one included, with the same message.
-    for inbox_device in (device, a_tablet, b_phone):
-        [row] = await cassandra.execute(
-            "SELECT inbox_seq, msg_id, conv_id, order_id, sender_user_id, sender_device_id, "
-            "payload_ver, payload, created_at FROM inbox_by_device WHERE device_id = ?",
-            [inbox_device],
-        )
+    # Fan-out: an inbox row for every device but the sending one, with the same message.
+    assert await inbox(cassandra, device) == []
+    for inbox_device in (a_tablet, b_phone):
+        [row] = await inbox(cassandra, inbox_device)
         assert row == {
-            "inbox_seq": 1,
-            "msg_id": msg_id,
             "conv_id": conv_id,
-            "order_id": order_id,
             "sender_user_id": a,
+            "msg_id": msg_id,
+            "kind": "message",
+            "order_id": order_id,
             "sender_device_id": device,
             "payload_ver": 3,
             "payload": payload,
             "created_at": created_at,
         }
+
+
+async def inbox(cassandra: CassandraManager, device: uuid.UUID) -> list[dict]:
+    return await cassandra.execute(
+        "SELECT conv_id, sender_user_id, msg_id, kind, order_id, sender_device_id, payload_ver, "
+        "payload, created_at FROM device_inbox WHERE device_id = ?",
+        [device],
+    )
+
+
+async def history(cassandra: CassandraManager, conv_id: uuid.UUID, bucket: int) -> list[dict]:
+    return await cassandra.execute(
+        "SELECT order_id, msg_id, sender_user_id FROM message_history "
+        "WHERE conv_id = ? AND month_bucket = ?",
+        [conv_id, bucket],
+    )
+
+
+def send_envelope(
+    user: uuid.UUID, device: uuid.UUID, conv_id: uuid.UUID, msg_id: uuid.UUID
+) -> dict:
+    return {
+        "user_id": str(user),
+        "device_id": str(device),
+        "frame": {
+            "type": "send",
+            "ref": "s1",
+            "conv_id": str(conv_id),
+            "msg_id": str(msg_id),
+            "created_at": int(datetime.now(UTC).timestamp() * 1000),
+            "payload_ver": 1,
+            "payload": base64.b64encode(b"hi").decode(),
+        },
+    }
+
+
+async def test_a_resend_in_the_same_month_keeps_its_order_id(cassandra: CassandraManager) -> None:
+    a, b = uuid.uuid7(), uuid.uuid7()
+    device, a_tablet, b_phone = uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
+    devices = KnownDevices()
+    devices.lists = {a: (device, a_tablet), b: (b_phone,)}
+    chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
+    conv_id = uuid.UUID(await create(chat, a, b))
+    msg_id = uuid.uuid7()
+    [first] = await chat.handle(send_envelope(a, device, conv_id, msg_id))
+    [second] = await chat.handle(send_envelope(a, device, conv_id, msg_id))
+    assert first == second and first["type"] == "result"
+    order_id = uuid.UUID(first["order_id"])
+    stored = await history(cassandra, conv_id, uuid7_month_bucket(order_id))
+    assert stored == [{"order_id": order_id, "msg_id": msg_id, "sender_user_id": a}]
+    for inbox_device in (a_tablet, b_phone):  # written twice, one row each
+        assert [r["order_id"] for r in await inbox(cassandra, inbox_device)] == [order_id]
+
+
+def new_message(
+    conv_id: uuid.UUID, msg_id: uuid.UUID, sender: uuid.UUID, order_id: uuid.UUID | None = None
+) -> NewMessage:
+    return NewMessage(
+        conv_id=conv_id,
+        order_id=order_id or uuid.uuid7(),
+        msg_id=msg_id,
+        sender_user_id=sender,
+        sender_device_id=uuid.uuid7(),
+        payload_ver=1,
+        payload=b"x",
+        created_at=NOW,
+    )
+
+
+async def test_the_history_store_finds_a_resend_only_from_the_same_sender(
+    cassandra: CassandraManager,
+) -> None:
+    store = ConversationStore(cassandra)
+    conv_id, msg_id, a, b = uuid.uuid4(), uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
+    first = new_message(conv_id, msg_id, a)
+    assert await store.add_message(first) == StoredMessage(first.order_id, duplicate=False)
+    # the same msg_id from another member: not a resend, stored
+    other = new_message(conv_id, msg_id, b)
+    assert await store.add_message(other) == StoredMessage(other.order_id, duplicate=False)
+    # the same sender again: found, nothing written
+    again = new_message(conv_id, msg_id, a)
+    assert await store.add_message(again) == StoredMessage(first.order_id, duplicate=True)
+    # another msg_id: not found, stored
+    fresh = new_message(conv_id, uuid.uuid7(), a)
+    assert await store.add_message(fresh) == StoredMessage(fresh.order_id, duplicate=False)
+    bucket = uuid7_month_bucket(first.order_id)
+    assert {r["order_id"] for r in await history(cassandra, conv_id, bucket)} == {
+        first.order_id,
+        other.order_id,
+        fresh.order_id,
+    }
+
+
+async def test_the_history_store_looks_only_in_this_months_bucket(
+    cassandra: CassandraManager,
+) -> None:
+    store = ConversationStore(cassandra)
+    conv_id, msg_id, a = uuid.uuid4(), uuid.uuid7(), uuid.uuid7()
+    december = uuid.UUID("01a2ce8b-d3ff-7000-8000-000000000001")  # 2026-12-31 23:59:59.999 UTC
+    january = uuid.UUID(int=december.int + (1 << 80))  # one millisecond later
+    assert (uuid7_month_bucket(december), uuid7_month_bucket(january)) == (202612, 202701)
+    await store.add_message(new_message(conv_id, msg_id, a, december))
+    stored = await store.add_message(new_message(conv_id, msg_id, a, january))
+    assert stored == StoredMessage(january, duplicate=False)  # stored again (accepted)
+
+
+async def test_two_racing_resends_give_the_oldest_order_id(cassandra: CassandraManager) -> None:
+    """Two resends that both got in (a race): a third finds both and answers the oldest."""
+    store = ConversationStore(cassandra)
+    conv_id, msg_id, a = uuid.uuid4(), uuid.uuid7(), uuid.uuid7()
+    older, newer = uuid.uuid7(), uuid.uuid7()
+    bucket = uuid7_month_bucket(older)
+    for order_id in (newer, older):
+        await cassandra.execute(
+            "INSERT INTO message_history (conv_id, month_bucket, order_id, msg_id, "
+            "sender_user_id) VALUES (?, ?, ?, ?, ?)",
+            [conv_id, bucket, order_id, msg_id, a],
+        )
+    found = await store.add_message(new_message(conv_id, msg_id, a, uuid.uuid7()))
+    assert found == StoredMessage(older, duplicate=True)
+
+
+async def test_the_msg_id_index_answers_inside_one_partition(cassandra: CassandraManager) -> None:
+    """The SAI index on message_history(msg_id): the lookup names the partition plus msg_id;
+    sender_user_id can't be added to the WHERE (it would need ALLOW FILTERING)."""
+    conv_id, msg_id, a = uuid.uuid4(), uuid.uuid7(), uuid.uuid7()
+    order_id = uuid.uuid7()
+    bucket = uuid7_month_bucket(order_id)
+    await ConversationStore(cassandra).add_message(new_message(conv_id, msg_id, a, order_id))
+    await ConversationStore(cassandra).add_message(new_message(conv_id, uuid.uuid7(), a))
+    found = await cassandra.execute(
+        "SELECT order_id, sender_user_id FROM message_history "
+        "WHERE conv_id = ? AND month_bucket = ? AND msg_id = ?",
+        [conv_id, bucket, msg_id],
+    )
+    assert found == [{"order_id": order_id, "sender_user_id": a}]
+    other_partition = await cassandra.execute(
+        "SELECT order_id FROM message_history "
+        "WHERE conv_id = ? AND month_bucket = ? AND msg_id = ?",
+        [uuid.uuid4(), bucket, msg_id],
+    )
+    assert other_partition == []
+
+
+async def test_a_chat_with_yourself_writes_only_your_other_devices(
+    cassandra: CassandraManager,
+) -> None:
+    a, phone, tablet = uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
+    devices = KnownDevices()
+    devices.lists = {a: (phone, tablet)}
+    chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
+    conv_id = uuid.UUID(await create(chat, a, a))
+    msg_id = uuid.uuid7()
+    [reply] = await chat.handle(send_envelope(a, phone, conv_id, msg_id))
+    assert reply["type"] == "result"
+    assert await inbox(cassandra, phone) == []
+    assert [r["msg_id"] for r in await inbox(cassandra, tablet)] == [msg_id]
+
+
+async def test_only_the_sending_device_writes_no_inbox(cassandra: CassandraManager) -> None:
+    a, phone = uuid.uuid7(), uuid.uuid7()
+    devices = KnownDevices()
+    devices.lists = {a: (phone,)}
+    chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
+    conv_id = uuid.UUID(await create(chat, a, a))
+    [reply] = await chat.handle(send_envelope(a, phone, conv_id, uuid.uuid7()))
+    assert reply["type"] == "result"
+    assert await inbox(cassandra, phone) == []
 
 
 async def test_a_stranger_cannot_send(cassandra: CassandraManager) -> None:
@@ -309,15 +480,8 @@ async def test_create_conversation_and_send_over_the_socket(
     assert reply["type"] == "result" and reply["msg_id"] == send_frame["msg_id"], reply
     assert fake_auth.device_list_calls == 1  # the sender's list came from Redis
     assert await redis.ttl(f"devices:{device.user_id}") > 86000  # GETEX renewed it
-    for inbox_device in (device.device_id, other_device):
-        rows = await cassandra.execute(
-            "SELECT inbox_seq, msg_id, order_id FROM inbox_by_device WHERE device_id = ?",
-            [uuid.UUID(inbox_device)],
-        )
-        assert rows == [
-            {
-                "inbox_seq": 1,
-                "msg_id": uuid.UUID(send_frame["msg_id"]),
-                "order_id": uuid.UUID(reply["order_id"]),
-            }
-        ]
+    query = "SELECT msg_id, order_id FROM device_inbox WHERE device_id = ?"
+    assert await cassandra.execute(query, [uuid.UUID(device.device_id)]) == []  # the sender
+    assert await cassandra.execute(query, [uuid.UUID(other_device)]) == [
+        {"msg_id": uuid.UUID(send_frame["msg_id"]), "order_id": uuid.UUID(reply["order_id"])}
+    ]

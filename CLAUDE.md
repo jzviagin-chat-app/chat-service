@@ -19,19 +19,20 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   Keep it in step with the code.
 - **Chat module** (`chat/`, phase 9 steps 4–6): `create_conversation` (computed 1:1 `conv_id`, auth's user
   check, `conversations` / `conversation_members` / `user_conversations` in Cassandra); `send`
-  (membership check, one plain INSERT into `message_history`, then fan-out, ✓ = `result {msg_id, order_id}`
-  only after every inbox is written;
+  (membership check, the history row, then fan-out, ✓ = `result {msg_id, order_id}`
+  only after every inbox is written; a resend in the same month (same `msg_id` + sender, found through
+  the SAI index on `message_history(msg_id)`) reuses its `order_id` and writes no second history row;
   `order_id` = a UUIDv7 made per send, its month = the history bucket; `payload` = base64, ≤ 512 KiB of
   base64 text (≈ 384 KiB decoded); `created_at` = epoch ms within ±24 h; the gateway's frame limit after
   `auth` is 520 KiB).
   Fan-out (step 6, `docs/CHAT.md` §5): device lists of every member (`chat/devices.py`:
   `GETEX devices:<user_id> EX 86400` through chat's own RedisManager instance, else auth's
-  `/internal/users/{id}/devices`; `404` = no devices), plus the sending device; one inbox row per device
-  (`chat/inbox.py`, the only writer of `inbox_by_device`: one conditional batch per row, `last_seq` +
-  `inbox_id` static, TTL 30 days; lost race → the reply's values; timeout → the same batch again, a
-  duplicate at worst; at most 50 lost races, each followed by a 0–20 ms random pause, and 10
-  timeouts, counted separately). Device list failed → `unavailable` `device list failed`; lost-race
-  limit → `inbox busy`. Every request has a time budget: `timeout_ms` from the gateway's envelope,
+  `/internal/users/{id}/devices`; `404` = no devices), minus the sending device (the ✓ proves it has
+  the message); one plain idempotent INSERT per device into `device_inbox` (`chat/inbox.py`, its only
+  writer; key `(device_id), conv_id, sender_user_id, msg_id, kind`, TTL 30 days, LeveledCompaction;
+  timeout → the same insert again, at most 10). Device list failed → `unavailable` `device list
+  failed`; inbox write failed → `storage unavailable`. `device_sync` exists for step 7 (unused). Every
+  request has a time budget: `timeout_ms` from the gateway's envelope,
   capped at 10 s, minus 500 ms → `deadline exceeded` (`docs/CHAT.md` §6).
   All Cassandra access through the generic `core/cassandra_manager.py`. Requirements:
   `docs/CHAT.md`; keep it in step with the code. Next: step 7, deliver + sync (publish to the holders,
@@ -95,26 +96,29 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   payload (base64)}` by a member → `result {msg_id, order_id}`, the row in `docker compose exec cassandra
   cqlsh -k chat -e "SELECT conv_id, month_bucket, order_id, msg_id, sender_user_id, sender_device_id,
   payload_ver, created_at FROM message_history"` (`month_bucket` = this month, sender ids = the token's
-  `sub` / `did`, `created_at` = the sent time); a repeat → a second row, a new `order_id`; a user outside
+  `sub` / `did`, `created_at` = the sent time); a repeat → the same `order_id`, no second row; a user outside
   the conversation (or an unknown `conv_id`) → `not_member`; a payload of exactly 524,288 base64
   characters (512 KiB of text, 393,216 bytes decoded) → `result`, the next valid length (524,292) →
   `too_large`; `created_at` 25 h off → `bad_created_at`; bad fields (msg_id
   version 4, `created_at` as a string / `true`, `payload_ver` 0, unpadded or URL-safe base64) →
   `invalid_request` + `field`; `docker compose stop cassandra` → `unavailable`; the log has `message
-  stored` with `conv_id` / `msg_id` / `order_id` and never the payload or `created_at`;
+  stored` with `conv_id` / `msg_id` / `order_id` / `duplicate` and never the payload or `created_at`;
   `chat_requests_total{type="send"}` on :9102.
-- **Fan-out checks** (after re-running `schema.cql` on the `chat` keyspace: it adds `inbox_by_device`):
-  a send in a chat between two registered users → one inbox row per device of both users, the sending
-  device included: `docker compose exec cassandra cqlsh -k chat -e "SELECT device_id, inbox_seq, inbox_id,
-  last_seq, msg_id, order_id FROM inbox_by_device"` (`msg_id` / `order_id` = the `result`'s; the next
-  send to a device → `inbox_seq` + 1, same `inbox_id`; a device's first row starts a new `inbox_id` at 1);
+- **Fan-out checks** (after re-running `schema.cql` on the `chat` keyspace: it adds `device_inbox`,
+  `device_sync` and the `msg_id` index, and drops `inbox_by_device`):
+  a send in a chat between two registered users → one inbox row per device of both users except the
+  sending device (it has no row; the sender's other devices do): `docker compose exec cassandra cqlsh -k
+  chat -e "SELECT device_id, conv_id, sender_user_id, msg_id, kind, order_id FROM device_inbox"`
+  (`msg_id` / `order_id` = the `result`'s, `kind` = `message`); a resend of the same `msg_id` in the
+  same month → the same `order_id` in the `result`, no second `message_history` row, still one inbox
+  row per device, the log line `message stored` with `duplicate: true`;
   `devices:<user_id>` in Redis db 2 is read and its TTL renewed to ~86400 (`TTL devices:<id>`), and a
-  missing key makes chat ask auth (auth writes the key); a sending device missing from its own list
-  still gets its row; a self-chat → only your devices; auth down / wrong `INTERNAL_API_TOKEN` with no
+  missing key makes chat ask auth (auth writes the key); a self-chat → only your other devices (none →
+  no row, still `result`); auth down / wrong `INTERNAL_API_TOKEN` with no
   key → `unavailable` (`device list failed` in dev); Redis stopped → lists come from auth, the send
   still succeeds; `docker compose stop cassandra` → `unavailable`; the log line `message stored` has
-  `devices` (the count); `chat_device_lists_total`, `chat_inbox_writes_total`,
-  `chat_inbox_lost_races_total`, `chat_inbox_timeouts_total` on :9102.
+  `devices` (the count); Redis manager log lines carry `manager` (`gateway` / `chat`);
+  `chat_device_lists_total`, `chat_inbox_writes_total`, `chat_inbox_timeouts_total` on :9102.
 - **Gateway checks:** auth_ok + `conn:<did>`; 4001/4002/4005; `POST /auth/logout` → `signed_out` 4004; reconnect
   revoked → 4004; `PUBLISH gateway:e2e-gw '{"type":"close_device","device_id":"…"}'` → 4004; renewal after
   `token/refresh`; ping/pong; flood → `rate_limited` ×10, 4007; a frame above 520 KiB → `frame_too_large`,

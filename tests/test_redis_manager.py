@@ -32,6 +32,7 @@ LOGGER = "chat_service.core.redis_manager"
 def make_manager(url: str = _TEST_REDIS, **overrides: Any) -> RedisManager:
     """Production defaults, except that nothing runs on its own unless a test asks for it."""
     options: dict[str, Any] = {
+        "name": "test",
         "call_timeout_seconds": 0.5,
         "failure_threshold": 3,
         "startup_timeout_seconds": 5,
@@ -205,6 +206,19 @@ async def test_without_channels_a_ping_closes_it(start_manager: StartManager) ->
     await manager.probe_round()
     assert not manager.is_open
     assert states.seen == [(True, "failures"), (False, "recovered")]
+
+
+async def test_every_log_line_names_the_manager(
+    start_manager: StartManager, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two instances run in one process (gateway, chat): each line says which one wrote it."""
+    manager = await start_manager(channel=None)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await fail(manager, 3)  # "redis call failed" x3, then "redis: open"
+        await manager.probe_round()  # "redis: closed"
+    messages = [r.getMessage() for r in caplog.records]
+    assert "redis: open" in messages and "redis: closed" in messages
+    assert {getattr(r, "manager", None) for r in caplog.records} == {"test"}
 
 
 async def test_start_without_waiting_returns_at_once_and_works_without_channels() -> None:

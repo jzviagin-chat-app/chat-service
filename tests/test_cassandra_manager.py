@@ -195,7 +195,7 @@ async def test_a_batch(session: FakeSession) -> None:
 
 async def test_a_batch_returns_its_rows(session: FakeSession) -> None:
     manager = await started(session)
-    session.rows = [{"[applied]": False, "last_seq": 4}]  # a conditional batch not applied
+    session.rows = [{"[applied]": False, "v": 4}]  # a conditional batch not applied
     assert await manager.execute_batch([("UPDATE A ? IF b = ?", [1, 2])]) == session.rows
     session.rows = None  # a plain batch
     assert await manager.execute_batch([("INSERT A ?", [1])]) == []

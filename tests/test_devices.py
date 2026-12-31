@@ -162,6 +162,7 @@ async def test_with_the_real_redis_manager(auth: FakeAuth) -> None:
     await client.flushdb()
     manager = RedisManager(
         _TEST_REDIS,
+        name="chat",
         call_timeout_seconds=0.5,
         failure_threshold=3,
         startup_timeout_seconds=5,

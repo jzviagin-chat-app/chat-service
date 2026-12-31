@@ -43,23 +43,37 @@ CREATE TABLE IF NOT EXISTS message_history (
   PRIMARY KEY ((conv_id, month_bucket), order_id)
 ) WITH CLUSTERING ORDER BY (order_id DESC);
 
--- Per-device inbox: messages numbered 1, 2, 3, ... (inbox_seq) with no holes. The number and the
--- message are written in one conditional batch (static last_seq + inbox_id), PLAN.md 5.1.
-CREATE TABLE IF NOT EXISTS inbox_by_device (
+-- Finds a resent message in its month (send's same-month dedup, docs/CHAT.md S5). The query names
+-- the whole partition (conv_id, month_bucket) plus msg_id, so the index is read in one partition.
+CREATE INDEX IF NOT EXISTS message_history_msg_id ON message_history (msg_id) USING 'sai';
+
+-- Replaced by device_inbox (step 6 was never deployed with it; empty in production).
+DROP TABLE IF EXISTS inbox_by_device;
+
+-- Per-device inbox: the entries a device hasn't acked yet. One plain INSERT per entry; the key makes
+-- a repeated write the same row. kind is in the key: a linked device can later hold both a message
+-- and the read receipt for it ('message' | 'receipt'; only 'message' is written so far).
+-- LeveledCompaction: acked entries will be deleted (step 7), and LCS purges those tombstones soon
+-- after gc_grace, while TWCS would keep them for the whole 30-day TTL (docs/CHAT.md F3).
+CREATE TABLE IF NOT EXISTS device_inbox (
   device_id        uuid,
-  inbox_seq        bigint,
-  msg_id           uuid,
   conv_id          uuid,
   sender_user_id   uuid,
+  msg_id           uuid,
+  kind             text,
+  order_id         uuid,          -- same value as in message_history
   sender_device_id uuid,
+  payload_ver      int,
   payload          blob,          -- ciphertext once E2E exists
   created_at       timestamp,
-  last_seq         bigint STATIC, -- the newest number
-  inbox_id         uuid STATIC,   -- a new id when the inbox restarts after expiry
-  payload_ver      int,
-  order_id         uuid,          -- same value as in message_history
-  PRIMARY KEY ((device_id), inbox_seq)
+  PRIMARY KEY ((device_id), conv_id, sender_user_id, msg_id, kind)
 ) WITH default_time_to_live = 2592000           -- 30 days for devices that stay offline
   AND gc_grace_seconds = 10800                  -- single node, no repairs: short grace is safe
-  AND compaction = {'class': 'TimeWindowCompactionStrategy',
-                    'compaction_window_unit': 'DAYS', 'compaction_window_size': 1};
+  AND compaction = {'class': 'LeveledCompactionStrategy'};
+
+-- When a device last synced: refreshed by every sync (step 7); missing = its inbox may have expired.
+-- Not used by the code yet.
+CREATE TABLE IF NOT EXISTS device_sync (
+  device_id uuid PRIMARY KEY,
+  synced_at timestamp
+) WITH default_time_to_live = 2592000;

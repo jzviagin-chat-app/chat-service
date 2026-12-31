@@ -395,6 +395,7 @@ async def test_chat_has_its_own_redis_manager(server: Server) -> None:
     opens chat's, and chat's failures never open the gateway's (docs/CHAT.md F2.3)."""
     chat_redis = server.app.state.chat_redis
     assert chat_redis is not server.gateway.redis
+    assert (server.gateway.redis.name, chat_redis.name) == ("gateway", "chat")  # in its log lines
     await enter_outage(server.gateway)
     assert server.gateway.redis.is_open and not chat_redis.is_open
     await recover(server.gateway)
