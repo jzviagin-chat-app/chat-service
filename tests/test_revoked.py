@@ -319,7 +319,7 @@ async def test_the_first_scan_is_retried_then_gives_up(
 
     settings_env.setenv("POD_NAME", f"test-{uuid.uuid4().hex[:8]}")
     settings_env.setenv("REDIS_STARTUP_TIMEOUT_SECONDS", "10")
-    manager = make_redis_manager(get_settings())
+    manager = make_redis_manager(get_settings(), "gateway")
     await manager.start()
     attempts = 0
     real_scan = RedisManager.scan

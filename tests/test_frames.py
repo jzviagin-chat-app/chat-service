@@ -250,6 +250,9 @@ async def test_frames_are_forwarded_in_an_envelope(server: Server, connect_devic
     assert envelope["user_id"] == device.user_id
     assert envelope["device_id"] == device.device_id
     assert envelope["frame"] == frame  # as received, unknown fields included
+    # how long the gateway waits (HANDLER_TIMEOUT_SECONDS, 10) as a duration, never a clock time
+    assert envelope["timeout_ms"] == 10_000 and type(envelope["timeout_ms"]) is int
+    assert "deadline" not in envelope
 
 
 async def test_ping_and_auth_are_not_forwarded(

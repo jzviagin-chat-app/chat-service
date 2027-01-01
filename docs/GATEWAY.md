@@ -200,6 +200,8 @@ accepted, unless the local list knows the device.
    order.
 2. One frame at a time per device: the next frame is not read until the backend answered.
 3. Backend timeout `HANDLER_TIMEOUT_SECONDS` (10), or it raises: `error unavailable` (+ `ref`).
+   The envelope carries this timeout as `timeout_ms` (§3), so chat stops by itself before it; the
+   gateway's own timeout stays as the safety net.
    A raised error is logged with its type and the traceback's file:line locations only, never its
    message or variables (they could quote the frame).
    The socket stays open.
@@ -226,7 +228,9 @@ accepted, unless the local list knows the device.
    closed, the app reconnects to a pod (or a moment) where chat works.
 
 ### R8. Redis outage mode (decided 2026-12-16; refactored and marker rule changed 2026-12-18)
-Every Redis call goes through one `RedisManager` (`core/redis_manager.py`): generic infrastructure that
+Every gateway Redis call goes through its `RedisManager` (`core/redis_manager.py`; the chat module has
+its own instance of the same class, docs/CHAT.md F2.3, so chat's failures never start outage mode;
+each instance's log lines carry its `name` as `manager`: `gateway` or `chat`): generic infrastructure that
 owns the client, an open/closed state ("is Redis reachable"), the pub/sub connection and a probe, and
 knows nothing about devices or keys. The gateway (`gateway/hub.py`) decides **outage mode starts when
 the manager opens** (and only then).
@@ -333,10 +337,16 @@ the gateway code doesn't change then.
 
 The gateway calls `handle` with one dict per forwarded frame and awaits a list of frames:
 ```json
-{"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "frame": {"type": "send", "ref": 7, "...": "..."}}
+{"user_id": "<sub>", "device_id": "<did>", "traceparent": "00-…-…-01", "timeout_ms": 10000, "frame": {"type": "send", "ref": 7, "...": "..."}}
 ```
 - `frame` is the app's frame as received (unknown fields included).
 - `traceparent` is present when known (the frame's span, or the app's own when tracing is off).
+- `timeout_ms` (always present, decided 2026-12-30): how long the gateway waits for the answer, an
+  integer in milliseconds (`HANDLER_TIMEOUT_SECONDS` × 1000). A duration, not a clock time, so the two
+  sides never compare clocks. Chat starts its own timer on arrival and stops its work by itself before
+  it runs out (docs/CHAT.md §6): chat is treated as a separate service, so it can't rely on the gateway
+  cancelling its work (that works only inside one process). When it runs out the gateway answers
+  `unavailable` itself (R7.3).
 - The answer is a list of frames (dicts) to send to this socket, in order; `[]` = nothing to send.
 
 - `frame.type` is one of the chat types of R7.5.

@@ -21,7 +21,12 @@ _ADD_MEMBER = (
 _ADD_TO_CHAT_LIST = (
     "INSERT INTO user_conversations (user_id, conv_id, kind, joined_at) VALUES (?, ?, 'direct', ?)"
 )
-# A plain INSERT: no dedup (a resend is stored again, ARCHITECTURE.md §5.6).
+# A resend in the same month: the SAI index on msg_id, read inside one partition. sender_user_id
+# can't be in the WHERE (it would need ALLOW FILTERING), so it is checked in code.
+_FIND_MESSAGE = (
+    "SELECT order_id, sender_user_id FROM message_history "
+    "WHERE conv_id = ? AND month_bucket = ? AND msg_id = ?"
+)
 _ADD_MESSAGE = (
     "INSERT INTO message_history (conv_id, month_bucket, order_id, msg_id, sender_user_id, "
     "sender_device_id, payload_ver, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -57,6 +62,18 @@ class NewMessage:
     created_at: datetime  # the app's clock (UTC), for display only
 
 
+@dataclass(frozen=True)
+class StoredMessage:
+    """Where a message is in the history: its order_id, and whether it was already there."""
+
+    order_id: uuid.UUID
+    duplicate: bool  # True: a resend found in the same month; its first order_id is reused
+
+
+class MsgIdTaken(Exception):
+    """This month's history of the conversation already has the msg_id from another sender."""
+
+
 class ConversationStore:
     def __init__(self, cassandra: CassandraManager) -> None:
         self._cassandra = cassandra
@@ -81,13 +98,28 @@ class ConversationStore:
             statements.append((_ADD_TO_CHAT_LIST, [user_id, conv_id, now]))
         await self._cassandra.execute_batch(statements)
 
-    async def add_message(self, message: NewMessage) -> None:
-        """Insert the message into the history, in the month bucket of its order_id."""
+    async def add_message(self, message: NewMessage) -> StoredMessage:
+        """Store the message in the history, in the month bucket of its order_id (docs/CHAT.md S5),
+        after looking its msg_id up in that bucket:
+        - found from another sender -> MsgIdTaken, nothing written;
+        - found only from this sender (a resend) -> nothing written, the stored order_id returned
+          (the oldest one, if two racing resends both got in);
+        - not found -> inserted.
+        Only that month is looked at: a msg_id from another month is not found."""
+        bucket = uuid7_month_bucket(message.order_id)
+        rows = await self._cassandra.execute(
+            _FIND_MESSAGE, [message.conv_id, bucket, message.msg_id]
+        )
+        if any(row["sender_user_id"] != message.sender_user_id for row in rows):
+            raise MsgIdTaken
+        stored = [row["order_id"] for row in rows]
+        if stored:
+            return StoredMessage(min(stored), duplicate=True)
         await self._cassandra.execute(
             _ADD_MESSAGE,
             [
                 message.conv_id,
-                uuid7_month_bucket(message.order_id),
+                bucket,
                 message.order_id,
                 message.msg_id,
                 message.sender_user_id,
@@ -97,3 +129,4 @@ class ConversationStore:
                 message.created_at,
             ],
         )
+        return StoredMessage(message.order_id, duplicate=False)

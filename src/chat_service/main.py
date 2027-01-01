@@ -15,6 +15,8 @@ from opentelemetry.trace import Tracer
 
 from chat_service.api import health
 from chat_service.chat.conversations import ConversationStore
+from chat_service.chat.devices import DeviceLists
+from chat_service.chat.inbox import Inboxes
 from chat_service.chat.module import ChatModule
 from chat_service.chat.users import AuthUsers
 from chat_service.config import Settings, get_settings
@@ -63,10 +65,13 @@ def make_cassandra_manager(settings: Settings, tracer: Tracer) -> CassandraManag
     )
 
 
-def make_redis_manager(settings: Settings) -> RedisManager:
-    """The one RedisManager of the process (SHARED_REDIS_URL), with the gateway's timers."""
+def make_redis_manager(settings: Settings, name: str) -> RedisManager:
+    """A RedisManager on SHARED_REDIS_URL, with the gateway's timers. Two per process: the
+    gateway's and the chat module's (device lists), so one's failures never open the other's.
+    `name` labels its log lines."""
     return RedisManager(
         settings.shared_redis_url,
+        name=name,
         call_timeout_seconds=settings.redis_timeout_seconds,
         failure_threshold=settings.breaker_failure_threshold,
         startup_timeout_seconds=settings.redis_startup_timeout_seconds,
@@ -84,25 +89,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if provider is not None:
         tracing.instrument_redis(provider)  # before the Redis client is created
     tracer = tracing.get_tracer(provider)
-    redis = make_redis_manager(settings)
+    redis = make_redis_manager(settings, "gateway")
+    chat_redis = make_redis_manager(settings, "chat")  # the chat module's own (device lists)
     # The chat module: Cassandra connects in the background (the pod never waits for it).
     cassandra = make_cassandra_manager(settings, tracer)
     auth_http = httpx.AsyncClient(
         timeout=settings.auth_internal_timeout_seconds, transport=make_auth_internal_transport()
     )
+    auth_users = AuthUsers(
+        auth_http,
+        settings.auth_internal_url,
+        settings.internal_api_token.get_secret_value(),
+        tracer,
+    )
     chat = ChatModule(
         ConversationStore(cassandra),
-        AuthUsers(
-            auth_http,
-            settings.auth_internal_url,
-            settings.internal_api_token.get_secret_value(),
-            tracer,
-        ),
+        auth_users,
+        devices=DeviceLists(chat_redis, auth_users),  # chat only reads devices:<user_id>
+        inboxes=Inboxes(cassandra),
         available=lambda: cassandra.available,
         debug=settings.environment == "dev",  # error messages say the exact cause
     )
     CHAT_CASSANDRA_UNAVAILABLE.set_function(lambda: 0.0 if cassandra.available else 1.0)
     app.state.chat = chat
+    app.state.chat_redis = chat_redis
     http = httpx.AsyncClient(timeout=settings.jwks_timeout_seconds, transport=make_jwks_transport())
     jwks = Jwks(
         http,
@@ -120,6 +130,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.metrics_port = metrics_server.port  # the real one when METRICS_PORT=0
     try:
         cassandra.start()  # returns at once; /healthz is 503 while it isn't available
+        chat_redis.start_without_waiting()  # without Redis, device lists come from auth
         await redis.start()  # waits for Redis (up to 60 s), else raises: the pod restarts
         await gateway.start()  # the first revoked scan, before any socket is accepted
         log.info("started", extra={"environment": settings.environment})
@@ -131,6 +142,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await auth_http.aclose()
         await cassandra.stop()
         await redis.stop()  # unsubscribes, closes the client
+        await chat_redis.stop()
         if provider is not None:
             await tracing.shutdown(provider)  # send the spans still waiting
     log.info("stopped")

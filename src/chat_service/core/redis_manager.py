@@ -1,7 +1,7 @@
 """RedisManager: the one way to Redis for the whole service (docs/GATEWAY.md R8).
 
 Infrastructure only: it knows Redis, not devices, sockets or keys. Others call its generic API and
-decide for themselves what a result means (gateway/registry.py, gateway/hub.py; later chat/).
+decide for themselves what a result means (gateway/registry.py, gateway/hub.py, chat/devices.py).
 
 It owns:
   the client         one redis-py client: per-call timeout (the socket timeouts), redis-py's own
@@ -88,6 +88,7 @@ class RedisManager:
         self,
         url: str,
         *,
+        name: str,
         call_timeout_seconds: float,
         failure_threshold: int,
         startup_timeout_seconds: float,
@@ -106,6 +107,9 @@ class RedisManager:
             socket_connect_timeout=call_timeout_seconds,
             retry=Retry(NoBackoff(), 0),
         )
+        # A label in every log line ("manager"), so two instances in one process can be told
+        # apart (main.py: "gateway" and "chat"). Only a label: nothing depends on it.
+        self.name = name
         self._call_timeout = call_timeout_seconds
         self._threshold = failure_threshold
         self._startup_timeout = startup_timeout_seconds
@@ -183,8 +187,16 @@ class RedisManager:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RedisUnavailableAtStartup("Redis unreachable") from e
-                log.warning("waiting for redis", extra={"error": type(e).__name__})
+                log.warning(
+                    "waiting for redis", extra={"manager": self.name, "error": type(e).__name__}
+                )
                 await asyncio.sleep(min(1.0, remaining))
+        self.start_without_waiting()
+
+    def start_without_waiting(self) -> None:
+        """Start the pub/sub and probe loops at once, without waiting for Redis (for a user that
+        can work without it). Redis away: calls fail and open the manager as usual; the probe
+        closes it once Redis answers (a PING when nothing is subscribed)."""
         self._tasks = [
             asyncio.create_task(self._pubsub_loop()),
             asyncio.create_task(self._probe_loop()),
@@ -208,6 +220,10 @@ class RedisManager:
 
     async def get(self, key: str) -> str | None:
         return cast("str | None", await self._call("get", lambda: self.client.get(key)))
+
+    async def getex(self, key: str, *, ex: int) -> str | None:
+        """GET that also sets the key's expiry to `ex` seconds (GETEX ... EX): None = no key."""
+        return cast("str | None", await self._call("getex", lambda: self.client.getex(key, ex=ex)))
 
     async def mget(self, keys: list[str]) -> list[str | None]:
         return cast("list[str | None]", await self._call("mget", lambda: self.client.mget(keys)))
@@ -279,7 +295,11 @@ class RedisManager:
         self._failures_in_a_row += 1
         log.warning(
             "redis call failed",
-            extra={"during": name, "failures_in_a_row": self._failures_in_a_row},
+            extra={
+                "manager": self.name,
+                "during": name,
+                "failures_in_a_row": self._failures_in_a_row,
+            },
         )
         if self._failures_in_a_row >= self._threshold:
             self._set_open("failures")
@@ -292,7 +312,7 @@ class RedisManager:
         self._open = True
         self._opened.set()
         self._fast_probes_until = 0.0  # opened again: the recovery window is cancelled
-        log.warning("redis: open", extra={"reason": reason})
+        log.warning("redis: open", extra={"manager": self.name, "reason": reason})
         self._notify_state(True, reason)
 
     def _set_closed(self) -> None:
@@ -302,7 +322,7 @@ class RedisManager:
         self._failures_in_a_row = 0
         self._opened.clear()
         self._fast_probes_until = time.monotonic() + self._recovery_fast
-        log.info("redis: closed")
+        log.info("redis: closed", extra={"manager": self.name})
         self._notify_state(False, "recovered")
 
     def _notify_state(self, is_open: bool, reason: str) -> None:
@@ -310,7 +330,10 @@ class RedisManager:
             try:
                 listener(is_open, reason)
             except Exception as e:
-                log.error("redis state listener failed", extra=exception_summary(e))
+                log.error(
+                    "redis state listener failed",
+                    extra={"manager": self.name, **exception_summary(e)},
+                )
 
     # ---- pub/sub ----
 
@@ -330,7 +353,9 @@ class RedisManager:
                     await self._wait_for_restart(seconds=self._outage_interval)
             except Exception as e:
                 # Not Redis: a bug. Log it, start over on a new connection after a pause.
-                log.error("redis pubsub loop failed", extra=exception_summary(e))
+                log.error(
+                    "redis pubsub loop failed", extra={"manager": self.name, **exception_summary(e)}
+                )
                 await self._pause()
 
     async def _listen(self) -> bool:
@@ -357,7 +382,10 @@ class RedisManager:
         except _CALL_ERRORS as e:
             self._subscribed = False
             self._failed_attempts += 1
-            log.warning("redis pubsub connection failed", extra={"error": type(e).__name__})
+            log.warning(
+                "redis pubsub connection failed",
+                extra={"manager": self.name, "error": type(e).__name__},
+            )
             self._set_open("connection")
             return True  # the connection is closed below, before any wait
         finally:
@@ -366,7 +394,10 @@ class RedisManager:
                 await pubsub.aclose()
             except Exception as e:
                 # The connection is dropped either way; the next attempt uses a new one.
-                log.error("redis pubsub close failed", extra=exception_summary(e))
+                log.error(
+                    "redis pubsub close failed",
+                    extra={"manager": self.name, **exception_summary(e)},
+                )
         return False
 
     def _handle(self, message: dict[str, Any]) -> None:
@@ -385,7 +416,10 @@ class RedisManager:
                     listener(message["channel"], text)
                 except Exception as e:
                     # Skip it for this listener; the message itself is never logged.
-                    log.error("redis message listener failed", extra=exception_summary(e))
+                    log.error(
+                        "redis message listener failed",
+                        extra={"manager": self.name, **exception_summary(e)},
+                    )
 
     def _confirm(self, channel: str) -> None:
         """Redis confirmed one SUBSCRIBE. Once every channel is confirmed, everything published on
@@ -397,7 +431,7 @@ class RedisManager:
             self._subscription += 1
             self._subscribed = True
             self._failed_attempts = 0
-            log.info("redis pubsub subscribed")
+            log.info("redis pubsub subscribed", extra={"manager": self.name})
 
     def _record_probe(self, probe_id: str) -> None:
         self._last_probe_id = probe_id
@@ -433,7 +467,9 @@ class RedisManager:
             try:
                 await self.probe_round()
             except Exception as e:
-                log.error("redis probe round failed", extra=exception_summary(e))
+                log.error(
+                    "redis probe round failed", extra={"manager": self.name, **exception_summary(e)}
+                )
                 await asyncio.sleep(self.error_pause_seconds)
 
     async def probe_round(self) -> None:
@@ -488,7 +524,7 @@ class RedisManager:
             return
         if not self._subscribed or self._subscription != probe.subscription:
             return  # the pub/sub loop already knew: it reconnected, or is reconnecting
-        log.warning("redis probe lost")
+        log.warning("redis probe lost", extra={"manager": self.name})
         self._reconnect()
         self._set_open("probe_lost")
 

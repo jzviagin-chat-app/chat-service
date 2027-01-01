@@ -12,6 +12,15 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
+from cassandra import (
+    InvalidRequest,
+    OperationTimedOut,
+    ReadTimeout,
+    Unavailable,
+    WriteTimeout,
+    WriteType,
+)
+from cassandra.cluster import NoHostAvailable
 
 from chat_service.core.cassandra_manager import (
     PROBE_CQL,
@@ -181,6 +190,48 @@ async def test_a_batch(session: FakeSession) -> None:
         [(("prepared", "INSERT A ?"), [1]), (("prepared", "INSERT B ?"), [2])],
     )
     assert params is None
+    await manager.stop()
+
+
+async def test_a_batch_returns_its_rows(session: FakeSession) -> None:
+    manager = await started(session)
+    session.rows = [{"[applied]": False, "v": 4}]  # a conditional batch not applied
+    assert await manager.execute_batch([("UPDATE A ? IF b = ?", [1, 2])]) == session.rows
+    session.rows = None  # a plain batch
+    assert await manager.execute_batch([("INSERT A ?", [1])]) == []
+    await manager.stop()
+
+
+@pytest.mark.parametrize(
+    ("error", "timed_out"),
+    [
+        (WriteTimeout("cas", write_type=WriteType.CAS), True),
+        (ReadTimeout("read"), True),
+        (OperationTimedOut("client side"), True),
+        (TimeoutError(), True),
+        (NoHostAvailable("none", {}), False),
+        (Unavailable("not enough replicas"), False),
+        (InvalidRequest("bad cql"), False),
+        (RuntimeError("other"), False),
+    ],
+)
+async def test_timed_out_says_whether_the_result_is_unknown(
+    session: FakeSession, error: BaseException, timed_out: bool
+) -> None:
+    manager = await started(session)
+    session.error = error
+    with pytest.raises(CassandraCallFailed) as raised:
+        await manager.execute_batch([("INSERT A ?", [1])])
+    assert raised.value.timed_out is timed_out
+    await manager.stop()
+
+
+async def test_our_own_timeout_counts_as_timed_out(session: FakeSession) -> None:
+    manager = await started(session, call_timeout_seconds=0.05)
+    session.hang = True  # the driver never calls back: our safety net fires
+    with pytest.raises(CassandraCallFailed) as raised:
+        await manager.execute_batch([("INSERT A ?", [1])])
+    assert raised.value.timed_out
     await manager.stop()
 
 

@@ -117,3 +117,19 @@ CHAT_USER_CHECKS = Counter(
 CHAT_CASSANDRA_UNAVAILABLE = Gauge(
     "chat_cassandra_unavailable", "1 while Cassandra can't be used (no session yet, or open)"
 )
+CHAT_DEVICE_LISTS = Counter(
+    "chat_device_lists_total",
+    "Device lists read for fan-out, by source (redis, auth, auth_unknown_user, failed)",
+    ["source"],
+)
+CHAT_INBOX_WRITES = Counter(
+    "chat_inbox_writes_total",
+    "Inbox rows written for fan-out (one per device and message), by outcome (ok, failed, "
+    "cancelled: stopped by the request's time budget)",
+    ["outcome"],
+)
+CHAT_INBOX_TIMEOUTS = Counter(
+    "chat_inbox_timeouts_total",
+    "Inbox inserts that timed out (result unknown; the same insert is sent again while attempts "
+    "remain)",
+)

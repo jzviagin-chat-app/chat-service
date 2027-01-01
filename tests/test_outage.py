@@ -12,6 +12,7 @@ from prometheus_client import REGISTRY
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from chat_service.core.redis_manager import RedisCallFailed
 from tests.conftest import (
     Connect,
     FakeAuth,
@@ -387,3 +388,26 @@ async def test_a_socket_that_joins_during_the_closing_round_gets_conn_soon(
         return await redis.get(f"conn:{joined[0]}") == gateway.gateway_id
 
     await eventually(written, wait=2)  # the next fast round writes it
+
+
+async def test_chat_has_its_own_redis_manager(server: Server) -> None:
+    """chat's device-list reads use a second RedisManager instance: the gateway's outage never
+    opens chat's, and chat's failures never open the gateway's (docs/CHAT.md F2.3)."""
+    chat_redis = server.app.state.chat_redis
+    assert chat_redis is not server.gateway.redis
+    assert (server.gateway.redis.name, chat_redis.name) == ("gateway", "chat")  # in its log lines
+    await enter_outage(server.gateway)
+    assert server.gateway.redis.is_open and not chat_redis.is_open
+    await recover(server.gateway)
+
+    good = chat_redis.client
+    chat_redis.client = dead_redis()
+    try:
+        for _ in range(3):
+            with pytest.raises(RedisCallFailed):
+                await chat_redis.getex("devices:x", ex=60)
+        assert chat_redis.is_open
+        assert not server.gateway.redis.is_open and not server.gateway.outage
+    finally:
+        await chat_redis.client.aclose()
+        chat_redis.client = good

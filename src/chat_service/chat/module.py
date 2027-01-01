@@ -8,17 +8,21 @@ request's `trace_id`; with `debug` (ENVIRONMENT=dev) its message also says the e
 (docs/CHAT.md §1).
 """
 
+import asyncio
 import base64
+import dataclasses
 import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, TypeGuard
+from typing import Any, TypeGuard
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import NewMessage
-from chat_service.chat.users import UserCheck, UserStatus
+from chat_service.chat.conversations import ConversationStore, MsgIdTaken, NewMessage
+from chat_service.chat.devices import DeviceLists
+from chat_service.chat.inbox import Inboxes, InboxTimedOut
+from chat_service.chat.users import AuthUsers, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManagerError
 from chat_service.core.metrics import CHAT_REQUESTS
 
@@ -41,26 +45,13 @@ MAX_PAYLOAD_BASE64_CHARS = 512 * 1024
 MAX_CLOCK_DIFFERENCE = timedelta(hours=24)  # created_at vs. the server's time
 MAX_PAYLOAD_VER = 2**31 - 1  # a Cassandra int
 
-
-class Store(Protocol):
-    """chat/conversations.py's ConversationStore (the tests pass a fake)."""
-
-    @property
-    def available(self) -> bool: ...
-
-    async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]: ...
-
-    async def create_direct(
-        self, conv_id: uuid.UUID, users: Collection[uuid.UUID], now: datetime
-    ) -> None: ...
-
-    async def add_message(self, message: NewMessage) -> None: ...
-
-
-class Users(Protocol):
-    """chat/users.py's AuthUsers (the tests pass a fake)."""
-
-    async def status(self, user_id: uuid.UUID) -> UserCheck: ...
+# The time budget (docs/CHAT.md §6). The gateway sends how long it will wait (`timeout_ms`); chat
+# starts its own timer when the envelope arrives (no clocks compared between the two) and stops
+# DEADLINE_MARGIN before the end, so its own answer reaches the gateway before the gateway gives up.
+DEADLINE_MARGIN = timedelta(milliseconds=500)
+# Chat's own cap, whatever the gateway sends; also the budget when `timeout_ms` is missing or
+# invalid.
+MAX_BUDGET = timedelta(seconds=10)
 
 
 def utc_now() -> datetime:
@@ -74,9 +65,11 @@ Handler = Callable[[dict[str, Any]], Awaitable[Reply]]
 class ChatModule:
     def __init__(
         self,
-        store: Store,
-        users: Users,
+        store: ConversationStore,
+        users: AuthUsers,
         *,
+        devices: DeviceLists,
+        inboxes: Inboxes,
         available: Callable[[], bool],
         debug: bool = False,
         now: Callable[[], datetime] = utc_now,
@@ -84,6 +77,8 @@ class ChatModule:
     ) -> None:
         self._store = store
         self._users = users
+        self._devices = devices
+        self._inboxes = inboxes
         self._available = available
         self._debug = debug  # ENVIRONMENT=dev: error messages say the exact cause
         self._now = now
@@ -106,7 +101,7 @@ class ChatModule:
         handler = self._handlers.get(kind) if isinstance(kind, str) else None
         if handler is None:
             return []  # the gateway forwards only the supported types
-        reply = await handler(envelope)
+        reply = await self._within_deadline(handler, envelope)
         if reply["type"] == "error":
             trace_id = _trace_id(envelope)
             if trace_id:
@@ -114,6 +109,26 @@ class ChatModule:
         outcome = "ok" if reply["type"] == "result" else reply["error"]
         CHAT_REQUESTS.labels(kind, outcome).inc()
         return [reply]
+
+    async def _within_deadline(self, handler: Handler, envelope: dict[str, Any]) -> Reply:
+        """Run the handler for at most its budget (docs/CHAT.md §6): min(timeout_ms, MAX_BUDGET)
+        minus DEADLINE_MARGIN, counted from now. When it runs out, the handler is cancelled (with
+        everything it awaits, e.g. inbox retries) and the answer is `unavailable` / `deadline
+        exceeded`; no budget left at all: that answer at once, without any work."""
+        frame: dict[str, Any] = envelope["frame"]
+        seconds_left = (_budget(envelope) - DEADLINE_MARGIN).total_seconds()
+        if seconds_left <= 0:
+            log.warning("chat request deadline exceeded", extra={"type": frame.get("type")})
+            return self._unavailable(frame, DEADLINE_EXCEEDED, "no time left at arrival")
+        try:
+            # asyncio.timeout ~ an AbortSignal.timeout() that also cancels the awaited work.
+            async with asyncio.timeout(seconds_left) as budget:
+                return await handler(envelope)
+        except TimeoutError:
+            if not budget.expired():
+                raise  # a TimeoutError from inside the handler, not our budget
+            log.warning("chat request deadline exceeded", extra={"type": frame.get("type")})
+            return self._unavailable(frame, DEADLINE_EXCEEDED, "ran past the deadline")
 
     # ---- create_conversation (docs/CHAT.md §2) ----
 
@@ -172,31 +187,88 @@ class ChatModule:
         if not self._store.available:
             return self._unavailable(frame, STORAGE_UNAVAILABLE, "cassandra is not available")
         caller = uuid.UUID(envelope["user_id"])  # verified by the gateway (token claims)
+        sender_device = uuid.UUID(envelope["device_id"])
         message = NewMessage(
             conv_id=conv_id,
             order_id=order_id,
             msg_id=msg_id,
             sender_user_id=caller,
-            sender_device_id=uuid.UUID(envelope["device_id"]),
+            sender_device_id=sender_device,
             payload_ver=payload_ver,
             payload=payload,
             created_at=created_at,
         )
         try:
-            if caller not in await self._store.members(conv_id):
+            members = await self._store.members(conv_id)
+            if caller not in members:
                 return _error(frame, "not_member", "not a member of this conversation")
-            await self._store.add_message(message)
+            stored = await self._store.add_message(message)
+        except MsgIdTaken:
+            # Another member's message has this msg_id: apps drop a msg_id they already have in the
+            # conversation, so this one would get a ✓ and never be seen (docs/CHAT.md S5.2).
+            return _invalid(frame, "msg_id", MSG_ID_TAKEN)
         except CassandraManagerError as e:
             return self._unavailable(frame, STORAGE_UNAVAILABLE, _storage_cause(e))
-        ids = {"conv_id": str(conv_id), "msg_id": str(msg_id), "order_id": str(order_id)}
-        log.info("message stored", extra=ids)  # never the payload or created_at
-        return _result(frame, msg_id=str(msg_id), order_id=str(order_id))
+        # A resend found in this month's history keeps its first order_id (docs/CHAT.md S5); the
+        # inboxes are written again with it (the same rows), in case the first try didn't finish.
+        # dataclasses.replace = a copy with one field changed (like {...message, order_id} in JS).
+        message = dataclasses.replace(message, order_id=stored.order_id)
+
+        # Fan-out (docs/CHAT.md F1): an inbox row for every device of every member, except the
+        # sending device (it has the message: the result proves it).
+        devices = await self._devices_of(members)
+        if isinstance(devices, str):
+            return self._unavailable(frame, DEVICE_LIST_FAILED, devices)
+        devices.discard(sender_device)
+        failure = await self._write_inboxes(devices, message)
+        if failure is not None:
+            return self._unavailable(frame, STORAGE_UNAVAILABLE, failure)
+
+        ids = {"conv_id": str(conv_id), "msg_id": str(msg_id), "order_id": str(message.order_id)}
+        # Never the payload or created_at.
+        log.info(
+            "message stored",
+            extra={**ids, "devices": len(devices), "duplicate": stored.duplicate},
+        )
+        return _result(frame, msg_id=str(msg_id), order_id=str(message.order_id))
+
+    async def _devices_of(self, members: Collection[uuid.UUID]) -> set[uuid.UUID] | str:
+        """Every device of every member (one set: no device twice), or why a list couldn't be
+        read. The lists are read at the same time (asyncio.gather ~ Promise.all)."""
+        lists = await asyncio.gather(*(self._devices.of_user(user) for user in members))
+        devices: set[uuid.UUID] = set()
+        for found in lists:
+            if found.failed:
+                return found.failure
+            devices.update(found.device_ids)
+        return devices
+
+    async def _write_inboxes(
+        self, devices: Collection[uuid.UUID], message: NewMessage
+    ) -> str | None:
+        """Write the message into every device's inbox, all at the same time, and wait for all of
+        them (also when one fails: none is left running after the answer). None when every one
+        was written, else the first failure's cause (for dev messages)."""
+        outcomes = await asyncio.gather(
+            *(self._inboxes.add(device, message) for device in devices),
+            return_exceptions=True,  # each failure comes back as a value instead of raising
+        )
+        failure: str | None = None
+        for outcome in outcomes:
+            if isinstance(outcome, CassandraManagerError):
+                failure = failure or _storage_cause(outcome)
+            elif isinstance(outcome, InboxTimedOut):
+                failure = failure or f"inbox: {outcome}"
+            elif isinstance(outcome, BaseException):
+                raise outcome  # a bug, not Cassandra: the gateway logs it and answers unavailable
+        return failure
 
 
 # ---- send's validation (docs/CHAT.md S2) ----
 
 SendFields = tuple[uuid.UUID, uuid.UUID, int, int, bytes]
 BAD_PAYLOAD = "payload must be a base64 string (standard, padded)"
+MSG_ID_TAKEN = "msg_id already used in this conversation by another sender"
 
 
 def _parse_send(frame: dict[str, Any]) -> SendFields | Reply:
@@ -270,6 +342,17 @@ def _from_epoch_ms(ms: int, now: datetime) -> datetime | None:
 
 STORAGE_UNAVAILABLE = "storage unavailable"
 USER_CHECK_FAILED = "user check failed"
+DEVICE_LIST_FAILED = "device list failed"
+DEADLINE_EXCEEDED = "deadline exceeded"
+
+
+def _budget(envelope: dict[str, Any]) -> timedelta:
+    """How long the request may run: the envelope's `timeout_ms`, at most MAX_BUDGET; MAX_BUDGET
+    when it is missing, not a JSON integer, or not positive."""
+    timeout_ms = envelope.get("timeout_ms")
+    if not _is_int(timeout_ms) or timeout_ms <= 0:
+        return MAX_BUDGET
+    return min(timedelta(milliseconds=timeout_ms), MAX_BUDGET)
 
 
 def _storage_cause(error: CassandraManagerError) -> str:

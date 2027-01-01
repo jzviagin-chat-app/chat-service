@@ -383,9 +383,13 @@ class DeviceSocket:
 
     async def _forward(self, frame: dict[str, Any]) -> None:
         assert self.claims is not None  # noqa: S101
+        timeout = self._settings.handler_timeout_seconds
         envelope: dict[str, Any] = {
             "user_id": self.claims.user_id,
             "device_id": self.claims.device_id,
+            # How long the gateway waits for the answer: chat stops by itself before that, so
+            # this works also once chat is a separate service (docs/GATEWAY.md §3).
+            "timeout_ms": int(timeout * 1000),
             "frame": frame,
         }
         carrier: dict[str, str] = {}
@@ -393,7 +397,7 @@ class DeviceSocket:
         if "traceparent" in carrier:
             envelope["traceparent"] = carrier["traceparent"]
         try:
-            async with asyncio.timeout(self._settings.handler_timeout_seconds):
+            async with asyncio.timeout(timeout):  # the safety net if chat doesn't answer
                 replies = await self._gw.backend.handle(envelope)
         except TimeoutError:
             log.warning("chat handler timed out", extra={"device_id": self.claims.device_id})
