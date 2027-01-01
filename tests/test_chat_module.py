@@ -14,15 +14,17 @@ from prometheus_client import REGISTRY
 
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import (
+    ConversationStore,
+    MsgIdTaken,
     NewMessage,
     StoredMessage,
     uuid7_month_bucket,
     uuid7_time,
 )
-from chat_service.chat.devices import DeviceList, DeviceSource
-from chat_service.chat.inbox import InboxTimedOut
+from chat_service.chat.devices import DeviceList, DeviceLists, DeviceSource
+from chat_service.chat.inbox import Inboxes, InboxTimedOut
 from chat_service.chat.module import ChatModule
-from chat_service.chat.users import UserCheck, UserStatus
+from chat_service.chat.users import AuthUsers, UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraUnavailable
 from tests.conftest import eventually
 
@@ -32,14 +34,27 @@ CONV = direct_conversation_id(CALLER, OTHER)
 NOW = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
 
 
-class FakeStore:
-    def __init__(self) -> None:
-        self.available = True
+# The fakes below are subclasses of the real classes (the module takes those types). They don't
+# call the real __init__: every method the module uses is replaced, so no Cassandra, Redis or
+# auth-service is needed.
+
+
+class FakeStore(ConversationStore):
+    def __init__(self) -> None:  # no super().__init__(): no Cassandra underneath
+        self._available = True
         self.rows: dict[uuid.UUID, set[uuid.UUID]] = {}
         self.calls: list[str] = []
         self.created: list[tuple[uuid.UUID, set[uuid.UUID], datetime]] = []
         self.messages: list[NewMessage] = []
         self.fail_on: str | None = None  # "members", "create" or "add_message"
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @available.setter
+    def available(self, value: bool) -> None:
+        self._available = value
 
     async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]:
         self.calls.append("members")
@@ -57,25 +72,28 @@ class FakeStore:
         self.rows.setdefault(conv_id, set()).update(users)
 
     async def add_message(self, message: NewMessage) -> StoredMessage:
-        """Like ConversationStore's: a message already there (same conversation, msg_id, sender
-        and month) is not stored again, and its order_id comes back."""
+        """Like ConversationStore's: the same msg_id in this conversation and month from another
+        sender -> MsgIdTaken; from this sender -> not stored again, its order_id comes back."""
         self.calls.append("add_message")
         if self.fail_on == "add_message":
             raise CassandraCallFailed("execute") from TimeoutError()
-        for old in self.messages:
-            same = (old.conv_id, old.msg_id, old.sender_user_id) == (
-                message.conv_id,
-                message.msg_id,
-                message.sender_user_id,
-            )
-            if same and uuid7_month_bucket(old.order_id) == uuid7_month_bucket(message.order_id):
-                return StoredMessage(old.order_id, duplicate=True)
+        month = uuid7_month_bucket(message.order_id)
+        found = [
+            old
+            for old in self.messages
+            if (old.conv_id, old.msg_id) == (message.conv_id, message.msg_id)
+            and uuid7_month_bucket(old.order_id) == month
+        ]
+        if any(old.sender_user_id != message.sender_user_id for old in found):
+            raise MsgIdTaken
+        if found:
+            return StoredMessage(found[0].order_id, duplicate=True)
         self.messages.append(message)
         return StoredMessage(message.order_id, duplicate=False)
 
 
-class FakeUsers:
-    def __init__(self) -> None:
+class FakeUsers(AuthUsers):
+    def __init__(self) -> None:  # no super().__init__(): no auth-service underneath
         self.statuses = {OTHER: UserStatus.ACTIVE, CALLER: UserStatus.ACTIVE}
         self.failure: str | None = None  # set: the check fails with this reason
         self.asked: list[uuid.UUID] = []
@@ -93,11 +111,11 @@ OTHER_PHONE = uuid.UUID("0193f0a2-2222-7333-8444-000000000002")
 OTHER_TABLET = uuid.UUID("0193f0a2-2222-7333-8444-000000000003")
 
 
-class FakeDevices:
+class FakeDevices(DeviceLists):
     """DeviceLists: `lists` per user (default: from Redis, CALLER's two devices and OTHER's two);
     `asked` = the users asked for."""
 
-    def __init__(self) -> None:
+    def __init__(self) -> None:  # no super().__init__(): no Redis / auth-service underneath
         self.lists: dict[uuid.UUID, DeviceList] = {
             CALLER: DeviceList(DeviceSource.REDIS, (DEVICE, CALLER_TABLET)),
             OTHER: DeviceList(DeviceSource.REDIS, (OTHER_PHONE, OTHER_TABLET)),
@@ -109,11 +127,11 @@ class FakeDevices:
         return self.lists.get(user_id, DeviceList(DeviceSource.AUTH_UNKNOWN_USER))
 
 
-class FakeInboxes:
+class FakeInboxes(Inboxes):
     """Inboxes: `written` = (device, message) per inbox row; `fail_for` makes a device's write
     raise; while `gate` is set and not released, every write waits for it."""
 
-    def __init__(self, calls: list[str]) -> None:
+    def __init__(self, calls: list[str]) -> None:  # no super().__init__(): no Cassandra
         self.calls = calls  # the store's: shows the order of history and inbox writes
         self.written: list[tuple[uuid.UUID, NewMessage]] = []
         self.fail_for: dict[uuid.UUID, Exception] = {}
@@ -525,12 +543,29 @@ async def test_a_resend_in_another_month_is_stored_again(
     assert len(store.messages) == 2  # accepted: apps drop it by msg_id
 
 
-async def test_the_same_msg_id_from_another_member_is_not_a_resend(
+MSG_ID_TAKEN = invalid("msg_id", "msg_id already used in this conversation by another sender")
+
+
+async def test_a_msg_id_used_by_another_member_is_refused_and_nothing_is_written(
+    send_chat: ChatModule, store: FakeStore, devices: FakeDevices, inboxes: FakeInboxes
+) -> None:
+    await ask(send_chat, send_frame())
+    store.calls.clear()
+    devices.asked.clear()
+    written = len(inboxes.written)
+    assert await ask(send_chat, send_frame(), caller=OTHER) == MSG_ID_TAKEN
+    assert store.calls == ["members", "add_message"]  # no inbox write
+    assert [m.sender_user_id for m in store.messages] == [CALLER]  # no history row
+    assert devices.asked == []  # no device lists
+    assert len(inboxes.written) == written
+
+
+async def test_a_taken_msg_id_error_carries_the_trace_id(
     send_chat: ChatModule, store: FakeStore
 ) -> None:
     await ask(send_chat, send_frame())
-    await ask(send_chat, send_frame(), caller=OTHER)
-    assert [m.sender_user_id for m in store.messages] == [CALLER, OTHER]
+    reply = await ask(send_chat, send_frame(), caller=OTHER, traceparent=TRACEPARENT)
+    assert reply == {**MSG_ID_TAKEN, "trace_id": TRACE_ID}
 
 
 async def test_the_other_member_can_send(send_chat: ChatModule, store: FakeStore) -> None:

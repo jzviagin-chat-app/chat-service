@@ -11,29 +11,13 @@ import enum
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Protocol
 
-from chat_service.chat.users import DevicesStatus, UserDevices, parse_device_ids
+from chat_service.chat.users import AuthUsers, DevicesStatus, parse_device_ids
 from chat_service.core.metrics import CHAT_DEVICE_LISTS
-from chat_service.core.redis_manager import RedisManagerError
+from chat_service.core.redis_manager import RedisManager, RedisManagerError
 
 DEVICES_KEY = "devices:{user_id}"
 DEVICES_KEY_TTL_SECONDS = 86400  # renewed on every read, like auth's write (ARCHITECTURE.md §5.4)
-
-
-class Redis(Protocol):
-    """core/redis_manager.py's RedisManager (the tests pass a fake)."""
-
-    @property
-    def is_open(self) -> bool: ...
-
-    async def getex(self, key: str, *, ex: int) -> str | None: ...
-
-
-class AuthDevices(Protocol):
-    """chat/users.py's AuthUsers (the tests pass a fake)."""
-
-    async def devices(self, user_id: uuid.UUID) -> UserDevices: ...
 
 
 class DeviceSource(enum.Enum):
@@ -55,7 +39,7 @@ class DeviceList:
 
 
 class DeviceLists:
-    def __init__(self, redis: Redis, auth: AuthDevices) -> None:
+    def __init__(self, redis: RedisManager, auth: AuthUsers) -> None:
         self._redis = redis
         self._auth = auth
 

@@ -14,15 +14,16 @@ from redis.asyncio import Redis
 from chat_service.chat.conversation_id import direct_conversation_id
 from chat_service.chat.conversations import (
     ConversationStore,
+    MsgIdTaken,
     NewMessage,
     StoredMessage,
     month_bucket,
     uuid7_month_bucket,
 )
-from chat_service.chat.devices import DeviceList, DeviceSource
+from chat_service.chat.devices import DeviceList, DeviceLists, DeviceSource
 from chat_service.chat.inbox import Inboxes
 from chat_service.chat.module import ChatModule
-from chat_service.chat.users import UserCheck, UserStatus
+from chat_service.chat.users import AuthUsers, UserCheck, UserStatus
 from chat_service.core.cassandra_manager import CassandraManager
 from tests.conftest import (
     TEST_CASSANDRA_HOSTS,
@@ -42,15 +43,20 @@ pytestmark = needs_cassandra
 NOW = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
 
 
-class ActiveUsers:
+class ActiveUsers(AuthUsers):
+    """AuthUsers where everyone is active (no auth-service underneath)."""
+
+    def __init__(self) -> None:  # no super().__init__()
+        pass
+
     async def status(self, user_id: uuid.UUID) -> UserCheck:
         return UserCheck(UserStatus.ACTIVE)
 
 
-class KnownDevices:
-    """Device lists: `lists` per user (others: none)."""
+class KnownDevices(DeviceLists):
+    """Device lists: `lists` per user (others: none); no Redis or auth-service underneath."""
 
-    def __init__(self) -> None:
+    def __init__(self) -> None:  # no super().__init__()
         self.lists: dict[uuid.UUID, tuple[uuid.UUID, ...]] = {}
 
     async def of_user(self, user_id: uuid.UUID) -> DeviceList:
@@ -283,28 +289,72 @@ def new_message(
     )
 
 
-async def test_the_history_store_finds_a_resend_only_from_the_same_sender(
-    cassandra: CassandraManager,
-) -> None:
+async def test_the_history_store_new_resend_and_taken(cassandra: CassandraManager) -> None:
     store = ConversationStore(cassandra)
     conv_id, msg_id, a, b = uuid.uuid4(), uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
     first = new_message(conv_id, msg_id, a)
     assert await store.add_message(first) == StoredMessage(first.order_id, duplicate=False)
-    # the same msg_id from another member: not a resend, stored
-    other = new_message(conv_id, msg_id, b)
-    assert await store.add_message(other) == StoredMessage(other.order_id, duplicate=False)
-    # the same sender again: found, nothing written
+    # the same sender again: a resend, found, nothing written
     again = new_message(conv_id, msg_id, a)
     assert await store.add_message(again) == StoredMessage(first.order_id, duplicate=True)
+    # the same msg_id from another member: refused, nothing written
+    with pytest.raises(MsgIdTaken):
+        await store.add_message(new_message(conv_id, msg_id, b))
     # another msg_id: not found, stored
     fresh = new_message(conv_id, uuid.uuid7(), a)
     assert await store.add_message(fresh) == StoredMessage(fresh.order_id, duplicate=False)
     bucket = uuid7_month_bucket(first.order_id)
     assert {r["order_id"] for r in await history(cassandra, conv_id, bucket)} == {
         first.order_id,
-        other.order_id,
         fresh.order_id,
     }
+
+
+async def test_a_msg_id_stored_by_two_senders_is_taken_for_both(
+    cassandra: CassandraManager,
+) -> None:
+    """Rows from two senders (two sends that raced past the check): any other sender's row
+    refuses the send, also for a sender that has a row of its own."""
+    store = ConversationStore(cassandra)
+    conv_id, msg_id, a, b = uuid.uuid4(), uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
+    order_id = uuid.uuid7()
+    bucket = uuid7_month_bucket(order_id)
+    for sender in (a, b):
+        await cassandra.execute(
+            "INSERT INTO message_history (conv_id, month_bucket, order_id, msg_id, "
+            "sender_user_id) VALUES (?, ?, ?, ?, ?)",
+            [conv_id, bucket, uuid.uuid7(), msg_id, sender],
+        )
+    for sender in (a, b):
+        with pytest.raises(MsgIdTaken):
+            await store.add_message(new_message(conv_id, msg_id, sender, uuid.uuid7()))
+
+
+async def test_a_send_with_another_members_msg_id_is_refused_and_writes_nothing(
+    cassandra: CassandraManager,
+) -> None:
+    a, b = uuid.uuid7(), uuid.uuid7()
+    a_phone, a_tablet, b_phone = uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
+    devices = KnownDevices()
+    devices.lists = {a: (a_phone, a_tablet), b: (b_phone,)}
+    chat = make_chat(cassandra, now=datetime.now(UTC), devices=devices)
+    conv_id = uuid.UUID(await create(chat, a, b))
+    msg_id = uuid.uuid7()
+    [first] = await chat.handle(send_envelope(a, a_phone, conv_id, msg_id))
+    order_id = uuid.UUID(first["order_id"])
+    [reply] = await chat.handle(send_envelope(b, b_phone, conv_id, msg_id))
+    assert reply == {
+        "type": "error",
+        "ref": "s1",
+        "error": "invalid_request",
+        "field": "msg_id",
+        "message": "msg_id already used in this conversation by another sender",
+    }
+    stored = await history(cassandra, conv_id, uuid7_month_bucket(order_id))
+    assert stored == [{"order_id": order_id, "msg_id": msg_id, "sender_user_id": a}]
+    # the inboxes hold only A's message: nothing from B
+    assert [r["sender_user_id"] for r in await inbox(cassandra, b_phone)] == [a]
+    assert [r["sender_user_id"] for r in await inbox(cassandra, a_tablet)] == [a]
 
 
 async def test_the_history_store_looks_only_in_this_months_bucket(

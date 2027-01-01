@@ -12,11 +12,9 @@ write to one device at the same time. The rows expire with the table's TTL (30 d
 
 import asyncio
 import uuid
-from collections.abc import Sequence
-from typing import Any, Protocol
 
 from chat_service.chat.conversations import NewMessage
-from chat_service.core.cassandra_manager import CassandraCallFailed
+from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManager
 from chat_service.core.metrics import CHAT_INBOX_TIMEOUTS, CHAT_INBOX_WRITES
 
 MAX_TIMEOUTS = 10  # timed-out inserts per device and message, then it fails
@@ -28,18 +26,12 @@ _ADD_ENTRY = (
 )
 
 
-class Cassandra(Protocol):
-    """core/cassandra_manager.py's CassandraManager (the tests may wrap it)."""
-
-    async def execute(self, cql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]: ...
-
-
 class InboxTimedOut(Exception):
     """MAX_TIMEOUTS timed-out inserts in a row for one device and message."""
 
 
 class Inboxes:
-    def __init__(self, cassandra: Cassandra, *, max_timeouts: int = MAX_TIMEOUTS) -> None:
+    def __init__(self, cassandra: CassandraManager, *, max_timeouts: int = MAX_TIMEOUTS) -> None:
         self._cassandra = cassandra
         self._max_timeouts = max_timeouts
 

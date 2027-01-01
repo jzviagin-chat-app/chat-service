@@ -60,11 +60,12 @@ def counter(name: str, **labels: str) -> float:
 CallHook = Callable[[str, Sequence[Any]], Awaitable[list[dict[str, Any]]]]
 
 
-class Wrapped:
+class Wrapped(CassandraManager):
     """The real manager, except that the next calls go through `hooks` (one per call, in order);
-    `calls` counts them."""
+    `calls` counts them. A CassandraManager (Inboxes takes that type) that forwards to `real`
+    instead of holding its own connection."""
 
-    def __init__(self, real: CassandraManager) -> None:
+    def __init__(self, real: CassandraManager) -> None:  # no super().__init__(): uses `real`
         self.real = real
         self.hooks: list[CallHook] = []
         self.calls = 0

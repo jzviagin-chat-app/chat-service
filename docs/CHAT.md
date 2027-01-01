@@ -178,7 +178,9 @@ history and in the inbox of every other device, §5; ARCHITECTURE.md §5.6). Del
    envelope's `user_id`) is not one of them, or there is no such conversation → `error not_member`
    (`not a member of this conversation`). The other member's status is not checked (a blocked or
    deleted recipient is not an error).
-3. The history row, unless it is a resend (S5): one plain `INSERT` into `message_history`: `conv_id`,
+3. The `msg_id` lookup (S5): used in this month by another sender → `invalid_request`,
+   `"field":"msg_id"`, `msg_id already used in this conversation by another sender`; nothing is written
+   and nothing of §5 runs. Then the history row, unless it is a resend (S5): one plain `INSERT` into `message_history`: `conv_id`,
    `month_bucket` (S1.2), `order_id`, `msg_id`, `sender_user_id` = the envelope's `user_id`,
    `sender_device_id` = the envelope's `device_id`, `payload_ver`, `payload` (the decoded bytes),
    `created_at` (the app's time, as a timestamp).
@@ -196,20 +198,25 @@ history and in the inbox of every other device, §5; ARCHITECTURE.md §5.6). Del
 3. Frame size: the gateway's limit after `auth` is 520 KiB (docs/GATEWAY.md R6.2): the largest payload
    (512 KiB of base64 text) + 8 KiB for the other fields (~250 bytes in a send frame).
 
-### S5. Resends in the same month (decided 2026-12-31; replaces "no server-side dedup" for this case)
+### S5. The `msg_id` lookup: resends and taken ids (decided 2026-12-31 / 2027-01-01; replaces "no server-side dedup" for this case)
 1. Before the history `INSERT`, chat looks the `msg_id` up in this conversation's partition for the
    month of the `order_id` it just made (S1.2): `SELECT order_id, sender_user_id FROM message_history
    WHERE conv_id = ? AND month_bucket = ? AND msg_id = ?`, answered by the SAI index on
    `message_history (msg_id)` inside that one partition.
-2. Only a row with the same `sender_user_id` counts (another member's message with the same `msg_id` is
-   not a resend). `sender_user_id` can't be in the `WHERE` (Cassandra would need `ALLOW FILTERING`), so
-   it is checked in code.
-3. Found → nothing is written to the history; the send goes on with the stored `order_id` (the oldest,
-   if there are several), the fan-out writes the inboxes again with it (the same rows: F3; this finishes
-   a fan-out the first try didn't complete), and the `result` carries it. Not found → the `INSERT`.
-4. Accepted limits: a resend in another month (the first try in the last moments of a month, the resend
-   in the next) is stored again with a new `order_id`; two resends racing each other may both be stored.
-   Apps still drop a known `msg_id` in a conversation (PLAN.md §4.2).
+2. **Any row from another sender** → the send is refused: `error invalid_request`, `"field":"msg_id"`,
+   `msg_id already used in this conversation by another sender`. Nothing is written (no history row, no
+   device lists read, no inbox rows). Why: apps drop a `msg_id` they already have in the conversation,
+   so storing it would give the sender a ✓ for a message nobody sees. `sender_user_id` can't be in the
+   `WHERE` (Cassandra would need `ALLOW FILTERING`), so it is checked in code.
+3. **Only rows from this sender** (a resend) → nothing is written to the history; the send goes on with
+   the stored `order_id` (the oldest, if there are several), the fan-out writes the inboxes again with it
+   (the same rows: F3; this finishes a fan-out the first try didn't complete), and the `result` carries
+   it. **No row** → a new message: the `INSERT`.
+4. Accepted limits (both rules): only the current month is looked at, so a resend in another month (the
+   first try in the last moments of a month, the resend in the next) is stored again with a new
+   `order_id`, and an id taken in an earlier month isn't noticed; two sends racing each other can both
+   pass the lookup (two resends → two rows; two senders → both stored). Apps still drop a known `msg_id`
+   in a conversation (PLAN.md §4.2).
 5. The lookup is one more Cassandra read per send, in the same partition the `INSERT` writes.
 6. A resend whose payload differs from the first (only a broken app) keeps the first payload in
    `message_history`, while the inbox rows are overwritten with the resend's values. Accepted, not
@@ -357,8 +364,9 @@ work when the gateway stops waiting (that works only inside one process). It sto
    busy device's partition can't be told apart from a sick Cassandra. The breaker opens only on 3 failed calls in
    a row pod-wide (any success in between resets the count) and closes on the next successful probe
    (every 1 s while open), so a burst of timeouts costs at most a few seconds of `unavailable`.
-2. **Resend dedup only within a month and without races** (S5.4): a resend across a month boundary, or
-   two racing resends, store the message twice; apps drop the copy by `msg_id`.
+2. **The `msg_id` lookup covers only the current month and no races** (S5.4): a resend across a month
+   boundary, or two racing resends, store the message twice (apps drop the copy by `msg_id`); a `msg_id`
+   taken by another sender in an earlier month, or by a racing send, is not refused.
 3. **Nothing tells a device it missed messages yet:** the inbox has no numbers. Step 7's sync reads the
    whole (unacked) inbox; `device_sync` tells a device whose inbox may have expired.
 4. **Multi-node Cassandra is untested** (one node, replication 1). With replication > 1 the inbox,

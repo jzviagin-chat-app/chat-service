@@ -70,6 +70,10 @@ class StoredMessage:
     duplicate: bool  # True: a resend found in the same month; its first order_id is reused
 
 
+class MsgIdTaken(Exception):
+    """This month's history of the conversation already has the msg_id from another sender."""
+
+
 class ConversationStore:
     def __init__(self, cassandra: CassandraManager) -> None:
         self._cassandra = cassandra
@@ -95,18 +99,20 @@ class ConversationStore:
         await self._cassandra.execute_batch(statements)
 
     async def add_message(self, message: NewMessage) -> StoredMessage:
-        """Store the message in the history, in the month bucket of its order_id, unless it is
-        already there (docs/CHAT.md S5): the same msg_id from the same sender in that bucket. Then
-        nothing is written and the stored order_id is returned (the oldest one, if two racing
-        resends both got in). A resend in another month is stored again."""
+        """Store the message in the history, in the month bucket of its order_id (docs/CHAT.md S5),
+        after looking its msg_id up in that bucket:
+        - found from another sender -> MsgIdTaken, nothing written;
+        - found only from this sender (a resend) -> nothing written, the stored order_id returned
+          (the oldest one, if two racing resends both got in);
+        - not found -> inserted.
+        Only that month is looked at: a msg_id from another month is not found."""
         bucket = uuid7_month_bucket(message.order_id)
         rows = await self._cassandra.execute(
             _FIND_MESSAGE, [message.conv_id, bucket, message.msg_id]
         )
-        # Only the same sender counts: another member's message with this msg_id is not a resend.
-        stored = [
-            row["order_id"] for row in rows if row["sender_user_id"] == message.sender_user_id
-        ]
+        if any(row["sender_user_id"] != message.sender_user_id for row in rows):
+            raise MsgIdTaken
+        stored = [row["order_id"] for row in rows]
         if stored:
             return StoredMessage(min(stored), duplicate=True)
         await self._cassandra.execute(

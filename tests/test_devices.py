@@ -10,7 +10,7 @@ from prometheus_client import REGISTRY
 from redis.asyncio import Redis
 
 from chat_service.chat.devices import DeviceList, DeviceLists, DeviceSource
-from chat_service.chat.users import DevicesStatus, UserDevices
+from chat_service.chat.users import AuthUsers, DevicesStatus, UserDevices
 from chat_service.core.redis_manager import RedisCallFailed, RedisManager, RedisUnavailable
 from tests.conftest import _TEST_REDIS, needs_redis
 
@@ -20,9 +20,13 @@ TABLET = uuid.UUID("0193f0a2-2222-7333-8444-000000000002")
 KEY = f"devices:{USER}"
 
 
-class FakeRedis:
-    def __init__(self) -> None:
-        self.is_open = False
+# The fakes are subclasses of the real classes (DeviceLists takes those types); they don't call
+# the real __init__: the methods DeviceLists uses are replaced.
+
+
+class FakeRedis(RedisManager):
+    def __init__(self) -> None:  # no super().__init__(): no Redis client underneath
+        self.open = False
         self.values: dict[str, str] = {}
         self.error: Exception | None = None
         self.calls: list[tuple[str, int]] = []
@@ -33,9 +37,13 @@ class FakeRedis:
             raise self.error
         return self.values.get(key)
 
+    @property
+    def is_open(self) -> bool:
+        return self.open
 
-class FakeAuth:
-    def __init__(self) -> None:
+
+class FakeAuth(AuthUsers):
+    def __init__(self) -> None:  # no super().__init__(): no auth-service underneath
         self.answer = UserDevices(DevicesStatus.FOUND, (TABLET,))
         self.asked: list[uuid.UUID] = []
 
@@ -82,7 +90,7 @@ async def test_a_miss_asks_auth(lists: DeviceLists, auth: FakeAuth) -> None:
 async def test_redis_open_asks_auth_without_touching_redis(
     lists: DeviceLists, redis: FakeRedis, auth: FakeAuth
 ) -> None:
-    redis.is_open = True
+    redis.open = True
     redis.values[KEY] = json.dumps([str(PHONE)])
     assert await lists.of_user(USER) == DeviceList(DeviceSource.AUTH, (TABLET,))
     assert redis.calls == []

@@ -22,6 +22,8 @@ The real-time messaging service (WebSockets). Part of the chat system in GitHub 
   (membership check, the history row, then fan-out, ✓ = `result {msg_id, order_id}`
   only after every inbox is written; a resend in the same month (same `msg_id` + sender, found through
   the SAI index on `message_history(msg_id)`) reuses its `order_id` and writes no second history row;
+  a `msg_id` used this month in the conversation by another sender → `invalid_request` `field: msg_id`,
+  nothing written;
   `order_id` = a UUIDv7 made per send, its month = the history bucket; `payload` = base64, ≤ 512 KiB of
   base64 text (≈ 384 KiB decoded); `created_at` = epoch ms within ±24 h; the gateway's frame limit after
   `auth` is 520 KiB).
@@ -96,7 +98,9 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   payload (base64)}` by a member → `result {msg_id, order_id}`, the row in `docker compose exec cassandra
   cqlsh -k chat -e "SELECT conv_id, month_bucket, order_id, msg_id, sender_user_id, sender_device_id,
   payload_ver, created_at FROM message_history"` (`month_bucket` = this month, sender ids = the token's
-  `sub` / `did`, `created_at` = the sent time); a repeat → the same `order_id`, no second row; a user outside
+  `sub` / `did`, `created_at` = the sent time); a repeat → the same `order_id`, no second row; the other
+  member sending the same `msg_id` → `invalid_request` `field: msg_id` (`msg_id already used …`), no
+  history row, no inbox rows; a user outside
   the conversation (or an unknown `conv_id`) → `not_member`; a payload of exactly 524,288 base64
   characters (512 KiB of text, 393,216 bytes decoded) → `result`, the next valid length (524,292) →
   `too_large`; `created_at` 25 h off → `bad_created_at`; bad fields (msg_id
@@ -111,7 +115,8 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   chat -e "SELECT device_id, conv_id, sender_user_id, msg_id, kind, order_id FROM device_inbox"`
   (`msg_id` / `order_id` = the `result`'s, `kind` = `message`); a resend of the same `msg_id` in the
   same month → the same `order_id` in the `result`, no second `message_history` row, still one inbox
-  row per device, the log line `message stored` with `duplicate: true`;
+  row per device, the log line `message stored` with `duplicate: true`; the other member sending that
+  `msg_id` → `invalid_request` `field: msg_id`, no new `device_inbox` rows;
   `devices:<user_id>` in Redis db 2 is read and its TTL renewed to ~86400 (`TTL devices:<id>`), and a
   missing key makes chat ask auth (auth writes the key); a self-chat → only your other devices (none →
   no row, still `result`); auth down / wrong `INTERNAL_API_TOKEN` with no
@@ -148,6 +153,8 @@ ENVIRONMENT=dev POD_NAME=e2e-gw SHARED_REDIS_URL=redis://localhost:6379/2 METRIC
   handing work off with `spawn` / a task (e.g. the holder-channel handler and the Redis state handler).
   Exception: an `async def` required by an interface stays async (FastAPI routes, where a plain `def` runs
   in a thread pool; the chat handler type, which later handlers will await in).
+- An interface (Protocol) is defined once, next to its implementation (or in a shared file if several
+  implement or use it), never copied per consumer; prefer taking the real class.
 - **Infrastructure managers are generic** (e.g. `core/redis_manager.py`): no business logic, no keys or
   devices; they own their own state (open/closed, connections, probes) and decide it alone. Others call
   their generic API and make the business decisions (e.g. the gateway decides outage mode).

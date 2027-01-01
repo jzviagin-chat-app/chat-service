@@ -16,13 +16,13 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, TypeGuard
+from typing import Any, TypeGuard
 
 from chat_service.chat.conversation_id import direct_conversation_id
-from chat_service.chat.conversations import NewMessage, StoredMessage
-from chat_service.chat.devices import DeviceList
-from chat_service.chat.inbox import InboxTimedOut
-from chat_service.chat.users import UserCheck, UserStatus
+from chat_service.chat.conversations import ConversationStore, MsgIdTaken, NewMessage
+from chat_service.chat.devices import DeviceLists
+from chat_service.chat.inbox import Inboxes, InboxTimedOut
+from chat_service.chat.users import AuthUsers, UserStatus
 from chat_service.core.cassandra_manager import CassandraCallFailed, CassandraManagerError
 from chat_service.core.metrics import CHAT_REQUESTS
 
@@ -54,39 +54,6 @@ DEADLINE_MARGIN = timedelta(milliseconds=500)
 MAX_BUDGET = timedelta(seconds=10)
 
 
-class Store(Protocol):
-    """chat/conversations.py's ConversationStore (the tests pass a fake)."""
-
-    @property
-    def available(self) -> bool: ...
-
-    async def members(self, conv_id: uuid.UUID) -> set[uuid.UUID]: ...
-
-    async def create_direct(
-        self, conv_id: uuid.UUID, users: Collection[uuid.UUID], now: datetime
-    ) -> None: ...
-
-    async def add_message(self, message: NewMessage) -> StoredMessage: ...
-
-
-class Users(Protocol):
-    """chat/users.py's AuthUsers (the tests pass a fake)."""
-
-    async def status(self, user_id: uuid.UUID) -> UserCheck: ...
-
-
-class Devices(Protocol):
-    """chat/devices.py's DeviceLists (the tests pass a fake)."""
-
-    async def of_user(self, user_id: uuid.UUID) -> DeviceList: ...
-
-
-class InboxWriter(Protocol):
-    """chat/inbox.py's Inboxes (the tests pass a fake)."""
-
-    async def add(self, device_id: uuid.UUID, message: NewMessage) -> None: ...
-
-
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -98,11 +65,11 @@ Handler = Callable[[dict[str, Any]], Awaitable[Reply]]
 class ChatModule:
     def __init__(
         self,
-        store: Store,
-        users: Users,
+        store: ConversationStore,
+        users: AuthUsers,
         *,
-        devices: Devices,
-        inboxes: InboxWriter,
+        devices: DeviceLists,
+        inboxes: Inboxes,
         available: Callable[[], bool],
         debug: bool = False,
         now: Callable[[], datetime] = utc_now,
@@ -236,6 +203,10 @@ class ChatModule:
             if caller not in members:
                 return _error(frame, "not_member", "not a member of this conversation")
             stored = await self._store.add_message(message)
+        except MsgIdTaken:
+            # Another member's message has this msg_id: apps drop a msg_id they already have in the
+            # conversation, so this one would get a ✓ and never be seen (docs/CHAT.md S5.2).
+            return _invalid(frame, "msg_id", MSG_ID_TAKEN)
         except CassandraManagerError as e:
             return self._unavailable(frame, STORAGE_UNAVAILABLE, _storage_cause(e))
         # A resend found in this month's history keeps its first order_id (docs/CHAT.md S5); the
@@ -297,6 +268,7 @@ class ChatModule:
 
 SendFields = tuple[uuid.UUID, uuid.UUID, int, int, bytes]
 BAD_PAYLOAD = "payload must be a base64 string (standard, padded)"
+MSG_ID_TAKEN = "msg_id already used in this conversation by another sender"
 
 
 def _parse_send(frame: dict[str, Any]) -> SendFields | Reply:
